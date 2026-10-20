@@ -423,6 +423,15 @@ branch. Send back: set `todo`, add the note, commit only the task file. net-werk
 The reviewer's verdicts are summarised into the merge commit and the task's notes, so the
 history that matters stays in git.
 
+### Later: the same agents for incoming work
+
+This design builds one product from a spec, which is a job that ends. Handling a stream of
+incoming work (issues, error reports, feedback) is a different shape: a fixed sequence of steps
+that starts again for each new item, triggered by an event rather than by ▶, with many runs side
+by side. That is not designed here. To keep it possible later, the planner, builder and reviewer
+files stay general: each takes its input from the brief it is given, not from where the brief
+came from, so a per-issue workflow can call the same three agents instead of new ones.
+
 ## How this differs from the current loop
 
 | | Current loop (`loop.sh build`) | Agent workflow (`workflow.mjs`) |
