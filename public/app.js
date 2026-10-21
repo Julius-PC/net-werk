@@ -28,7 +28,9 @@ const state = {
   prevStatus: null, // Map id -> status from the previous snapshot (null on first load)
   seen: new Set(), // loop-log lines already turned into chips/floaters
   followed: null, // id of the task the Focus camera last moved to
-  taskAct: null, // { id, act: 'done' | 'unblock', note, busy } while a task action is being confirmed
+  taskAct: null, // { id, act: 'done' | 'unblock' | 'approve' | 'send-back', note, busy } while a task action is being confirmed
+  canvas: 'graph', // 'graph' | 'workflow': which view the canvas shows
+  wfStep: null, // the step picked in the workflow view
 }
 
 /* ---------- projects & routing ---------------------------------------------- */
@@ -41,7 +43,7 @@ async function loadProjects() {
 }
 
 function open(slug) {
-  Object.assign(state, { slug, taskAct: null, selected: null, fitted: false, graphKey: '', prevStatus: null, seen: new Set(), followed: null, data: null })
+  Object.assign(state, { slug, taskAct: null, selected: null, fitted: false, graphKey: '', prevStatus: null, seen: new Set(), followed: null, data: null, wfStep: null })
   $('lane').innerHTML = ''
   $('fx').innerHTML = ''
   closePops()
@@ -92,6 +94,25 @@ async function renderNav() {
 
 const statusOf = (t) => (t.status === 'todo' && t.ready ? 'ready' : t.status)
 
+// Workflow runs (harness/workflow.json + kit/harness/bin/workflow.mjs): several tasks at once, each
+// with its own "instance" of the workflow — which step it is on and which agent is working on it.
+const wf = (d) => (d?.workflow && !d.workflow.error ? d.workflow : null)
+const instanceOf = (d, id) => wf(d)?.instances.find((i) => i.task === id) ?? null
+const liveInstances = (d) => (wf(d)?.instances ?? []).filter((i) => i.state === 'running')
+const stepOf = (d, id) => wf(d)?.definition.steps.find((s) => s.id === id) ?? null
+const workflowRunning = (d) => running(d) && d.runner?.run?.mode === 'workflow'
+const words = (s) => String(s ?? '').replace(/-/g, ' ')
+const shortModel = (m) => String(m ?? '').replace(/^claude-/, '')
+// What an instance is doing right now, in two or three words: the badge on its node.
+function badgeText(i) {
+  if (i.state === 'waiting') return 'waits for you'
+  if (i.state === 'stalled') return 'stalled'
+  if (i.state !== 'running') return null
+  if (i.agent) return words(i.agent)
+  return { checks: 'running the gates', sensitive: 'deciding', merge: 'merging' }[i.step] ?? words(i.step)
+}
+const badgeRole = (i) => (i.state === 'running' ? i.agent ?? 'runner' : i.state)
+
 function render(first = false) {
   const d = state.data
   if (!d) return
@@ -101,11 +122,13 @@ function render(first = false) {
   renderSummary(d)
   renderPhases(d)
 
-  const key = JSON.stringify([d.tasks.map((t) => [t.id, statusOf(t), t.notes ?? '']), running(d), replanning(d), $('hideDone').checked, $('onlyHuman').checked, $('phase').value, state.selected])
+  const insts = (wf(d)?.instances ?? []).map((i) => [i.task, i.state, i.step, i.agent, i.attempt])
+  const key = JSON.stringify([d.tasks.map((t) => [t.id, statusOf(t), t.notes ?? '']), insts, running(d), replanning(d), $('hideDone').checked, $('onlyHuman').checked, $('phase').value, state.selected])
   if (key !== state.graphKey) {
     renderGraph(d, first)
     state.graphKey = key
   }
+  renderCanvas(d)
   renderFlow(d, first)
   renderCommits(d)
   renderLoop(d)
@@ -133,6 +156,8 @@ function renderSummary(d) {
   const seg = [
     ['done', d.counts.done, 'var(--done)'],
     [running(d) ? 'doing' : 'stalled', d.counts.doing, running(d) ? 'var(--doing)' : 'var(--stalled)'],
+    ['in review', d.counts.review, 'var(--review)'],
+    ['to approve', d.counts.approve, 'var(--human)'],
     ['ready', ready, 'var(--ready)'],
     ['blocked', d.counts.blocked, 'var(--blocked)'],
   ]
@@ -148,11 +173,14 @@ function renderSummary(d) {
   const humans = d.tasks.filter((t) => t.owner === 'human' && t.status !== 'done' && t.status !== 'dropped')
   const readyHumans = humans.filter((t) => t.ready)
   const blocked = d.tasks.filter((t) => t.status === 'blocked')
-  const painted = paint($('gates'), `<div class="card-head"><span class="eyebrow">Waiting on you</span><span class="count">${readyHumans.length + blocked.length || ''}</span></div>
-    ${readyHumans.length || blocked.length
-      ? `<ul>${[...blocked, ...readyHumans].map((t) => `<li data-id="${esc(t.id)}" class="${t.status === 'blocked' ? 'blocked' : ''}">
-          <span class="t">${esc(t.title)}</span>
+  const approvals = d.tasks.filter((t) => t.status === 'approve')
+  const mine = [...approvals, ...blocked, ...readyHumans]
+  const painted = paint($('gates'), `<div class="card-head"><span class="eyebrow">Waiting on you</span><span class="count">${mine.length || ''}</span></div>
+    ${mine.length
+      ? `<ul>${mine.map((t) => `<li data-id="${esc(t.id)}" class="${t.status === 'blocked' || t.status === 'approve' ? t.status : ''}">
+          <span class="t">${t.status === 'approve' ? 'Approve: ' : ''}${esc(t.title)}</span>
           ${t.status === 'blocked' ? `<span class="n">${esc(t.notes ?? 'blocked — no note says why')}</span>` : ''}
+          ${t.status === 'approve' ? `<span class="n">${esc(t.sensitive ?? 'The workflow passed it and is waiting for you.')}</span>` : ''}
           ${taskActions(t)}</li>`).join('')}</ul>`
       : `<div class="muted small">Nothing right now. ${humans.length} of your tasks come later.</div>`}`)
   if (painted) $('gates').querySelectorAll('li').forEach((li) => (li.onclick = (e) => { if (!e.target.closest('.acts')) select(li.dataset.id) }))
@@ -166,10 +194,23 @@ function renderSummary(d) {
 
 const canMark = (t) => t.owner === 'human' && t.status !== 'done' && t.status !== 'dropped'
 const canUnblock = (t) => t.status === 'blocked'
+const canDecide = (t) => t.status === 'approve'
 
 function taskActions(t) {
-  if (state.data?.controls?.read_only || (!canMark(t) && !canUnblock(t))) return ''
+  if (state.data?.controls?.read_only || (!canMark(t) && !canUnblock(t) && !canDecide(t))) return ''
   const a = state.taskAct?.id === t.id ? state.taskAct : null
+  if (a?.act === 'approve') {
+    return `<div class="acts confirm"><span>Merge <code>${esc(t.branch ?? `wf/${t.id}`)}</code> into the base branch? It's committed as <code>task(${esc(t.id)})</code>. Nothing is pushed.</span>
+      <span class="row"><button class="mini" data-task-act="cancel">Cancel</button><button class="mini go" data-task-act="confirm" data-id="${esc(t.id)}" ${a.busy ? 'disabled' : ''}>${a.busy ? 'Merging…' : 'Approve and merge'}</button></span></div>`
+  }
+  if (a?.act === 'send-back') {
+    return `<div class="acts confirm"><label>What should change? <i>goes into the task's notes for the next builder</i>
+        <textarea data-task-note rows="2" placeholder="e.g. keep the token out of the logs"></textarea></label>
+      <span class="row"><button class="mini" data-task-act="cancel">Cancel</button><button class="mini go" data-task-act="confirm" data-id="${esc(t.id)}" ${a.busy ? 'disabled' : ''}>${a.busy ? 'Sending…' : 'Send back'}</button></span></div>`
+  }
+  if (canDecide(t)) {
+    return `<div class="acts"><button class="mini" data-task-act="send-back" data-id="${esc(t.id)}">Send back</button><button class="mini go" data-task-act="approve" data-id="${esc(t.id)}">Approve</button></div>`
+  }
   if (a?.act === 'done') {
     return `<div class="acts confirm"><span>Mark this done? It's committed to the repo as <code>task(${esc(t.id)})</code>.</span>
       <span class="row"><button class="mini" data-task-act="cancel">Cancel</button><button class="mini go" data-task-act="confirm" data-id="${esc(t.id)}" ${a.busy ? 'disabled' : ''}>${a.busy ? 'Marking…' : 'Mark done'}</button></span></div>`
@@ -210,7 +251,7 @@ document.addEventListener('click', async (e) => {
   e.stopPropagation()
   const act = b.dataset.taskAct
   if (act === 'cancel') { state.taskAct = null; return repaintTasks() }
-  if (act === 'done' || act === 'unblock') {
+  if (act === 'done' || act === 'unblock' || act === 'approve' || act === 'send-back') {
     state.taskAct = { id: b.dataset.id, act, note: '' }
     repaintTasks()
     document.querySelector('textarea[data-task-note]')?.focus()
@@ -221,19 +262,21 @@ document.addEventListener('click', async (e) => {
   const task = state.data.tasks.find((t) => t.id === id)
   state.taskAct.busy = true
   repaintTasks()
+  const decide = what === 'approve' || what === 'send-back'
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(state.slug)}/tasks/${encodeURIComponent(id)}`, {
+    const res = await fetch(`/api/projects/${encodeURIComponent(state.slug)}/tasks/${encodeURIComponent(id)}${decide ? `/${what}` : ''}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
-      body: JSON.stringify({ to: what === 'done' ? 'done' : 'todo', note }),
+      body: JSON.stringify(decide ? { note } : { to: what === 'done' ? 'done' : 'todo', note }),
     })
     const out = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(out.error ?? `HTTP ${res.status}`)
-    toast(out.warning ? `${task?.title ?? id}: ${out.warning}` : what === 'done' ? `✓ ${task?.title ?? id} — done and committed` : `↺ ${task?.title ?? id} — unblocked; the loop can pick it up`, out.warning ? 'error' : '')
+    const done = { done: `✓ ${task?.title ?? id} — done and committed`, unblock: `↺ ${task?.title ?? id} — unblocked; the loop can pick it up`, approve: `✓ ${task?.title ?? id} — approved and merged`, 'send-back': `↺ ${task?.title ?? id} — sent back to a builder` }[what]
+    toast(out.warning ? `${task?.title ?? id}: ${out.warning}` : done, out.warning ? 'error' : '')
     state.taskAct = null
   } catch (err) {
     state.taskAct.busy = false
-    toast(`Couldn't ${what === 'done' ? 'mark that done' : 'unblock that'}: ${err.message}`, 'error')
+    toast(`Couldn't ${{ done: 'mark that done', unblock: 'unblock that', approve: 'approve that', 'send-back': 'send that back' }[what]}: ${err.message}`, 'error')
   }
   repaintTasks()
 })
@@ -252,7 +295,15 @@ function renderRun(d) {
     : ''
   const note = (t) => (t?.notes ? `<div class="note"><span class="eyebrow">Notes on the task</span>${esc(t.notes)}</div>` : '')
   let kind, html, target
-  if (replanning(d)) {
+  const live = liveInstances(d)
+  if (workflowRunning(d)) {
+    kind = 'building'
+    target = live[0]?.task ?? next?.id
+    html = `<span class="state"><i></i>Workflow running</span>
+      <div class="task-line">${live.length ? `${live.length} task${live.length === 1 ? '' : 's'} in progress` : 'Choosing the next tasks'}</div>
+      <div class="meta">${[r.run?.iteration ? `${r.run.iteration}${r.run.max ? ` of ${r.run.max}` : ''} started` : '', `up ${ago(r.since)}`].filter(Boolean).join(' · ')}</div>
+      ${live.length ? `<ul class="instances">${live.map((i) => `<li data-id="${esc(i.task)}"><b>${esc(clip(d.tasks.find((t) => t.id === i.task)?.title ?? i.task, 30))}</b><span>${esc(badgeText(i))}${i.attempt > 1 ? ` · try ${i.attempt}` : ''}</span></li>`).join('')}</ul>` : ''}`
+  } else if (replanning(d)) {
     kind = 'replanning'
     target = doing?.id ?? next?.id
     html = `<span class="state"><i></i>Re-planning</span>
@@ -291,7 +342,7 @@ function renderRun(d) {
   now.className = `card run ${kind}`
   now.innerHTML = html
   now.toggleAttribute('data-click', !!target)
-  now.onclick = target ? () => select(target) : null
+  now.onclick = target ? (e) => select(e.target.closest('li[data-id]')?.dataset.id ?? target) : null
 }
 
 // "Stopped: no progress" → "no progress", for places that already say it stopped.
@@ -398,6 +449,7 @@ function renderGraph(d, first) {
   }
   const doing = d.tasks.find((t) => t.status === 'doing')
   const live = !!doing && building(d) // `doing` with no loop behind it is stalled; during a re-plan it's on hold
+  const insts = new Map((wf(d)?.instances ?? []).map((i) => [i.task, i]))
 
   const edges = document.createElementNS(svgNS, 'g')
   const nodes = document.createElementNS(svgNS, 'g')
@@ -414,7 +466,7 @@ function renderGraph(d, first) {
       const cls = ['edge']
       if (byId.get(dep)?.status === 'done') cls.push('done')
       if (byId.get(dep)?.status === 'dropped' || t.status === 'dropped') cls.push('dropped')
-      if (live && t.id === doing.id) cls.push('flow') // current flowing into the task being built
+      if ((live && t.id === doing.id) || insts.get(t.id)?.state === 'running') cls.push('flow') // current flowing into a task being built
       if (justDone.has(dep) && (justReady.has(t.id) || t.status === 'doing')) cls.push('unlock')
       if (focus) cls.push(focus.has(dep) && focus.has(t.id) ? 'hot' : 'dim')
       p.setAttribute('class', cls.join(' '))
@@ -426,9 +478,12 @@ function renderGraph(d, first) {
     const { x, y } = pos.get(t.id)
     const g = document.createElementNS(svgNS, 'g')
     const s = statusOf(t)
-    const stalled = t.status === 'doing' && !running(d)
+    const inst = insts.get(t.id)
+    const working = inst?.state === 'running' && running(d)
+    const stalled = (t.status === 'doing' || t.status === 'review') && !running(d)
     const held = t.status === 'doing' && replanning(d)
     const cls = ['node', s]
+    if (working) cls.push('working')
     if (stalled) cls.push('stalled')
     if (held) cls.push('held')
     if (t.owner === 'human') cls.push('human')
@@ -440,7 +495,9 @@ function renderGraph(d, first) {
     g.setAttribute('transform', `translate(${x},${y})`)
     g.setAttribute('tabindex', '0')
     g.setAttribute('role', 'button')
-    const label = stalled ? 'doing, stalled' : held ? 'doing, on hold while re-planning' : s
+    const btxt = inst && t.status !== 'done' && t.status !== 'dropped' ? badgeText(stalled && inst.state === 'running' ? { ...inst, state: 'stalled' } : inst) : null
+    const bw = btxt ? Math.round(16 + 6 * (btxt.length + (inst.attempt > 1 ? 4 : 0))) : 0
+    const label = `${stalled ? `${s}, stalled` : held ? 'doing, on hold while re-planning' : s}${btxt ? `, ${btxt}` : ''}`
     const needsYou = t.owner === 'human' && t.status !== 'done' && t.status !== 'dropped'
     g.setAttribute('aria-label', `${t.title} — ${label}${needsYou ? ', needs you' : ''}`)
     const hasIn = t.depends_on.some((dep) => pos.has(dep))
@@ -460,7 +517,8 @@ function renderGraph(d, first) {
       <text class="title" x="16" y="${24 + (NODE_H - 30) / 2 + 4.5}">${esc(clip(t.title, 34))}</text>
       ${hasIn ? `<circle class="port" cx="0" cy="${NODE_H / 2}" r="4"></circle>` : ''}
       ${hasOut ? `<circle class="port" cx="${NODE_W}" cy="${NODE_H / 2}" r="4"></circle>` : ''}
-      ${t.owner === 'human' && t.status !== 'done' && t.status !== 'dropped' ? `<g class="tag" transform="translate(${NODE_W - 44},${NODE_H - 8})"><rect width="38" height="17" rx="6"></rect><text x="19" y="12" text-anchor="middle">you</text></g>` : ''}`
+      ${t.owner === 'human' && t.status !== 'done' && t.status !== 'dropped' ? `<g class="tag" transform="translate(${NODE_W - 44},${NODE_H - 8})"><rect width="38" height="17" rx="6"></rect><text x="19" y="12" text-anchor="middle">you</text></g>` : ''}
+      ${btxt ? `<g class="agent-badge role-${esc(stalled ? 'stalled' : badgeRole(inst))}" data-tip="task:${esc(t.id)}" transform="translate(${NODE_W - bw - 10},${NODE_H - 9})"><rect width="${bw}" height="18" rx="9"></rect><text x="${bw / 2}" y="12.5" text-anchor="middle">${esc(btxt)}${inst.attempt > 1 ? ` · ${inst.attempt}` : ''}</text></g>` : ''}`
     g.addEventListener('click', (e) => { e.stopPropagation(); select(t.id) })
     g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(t.id) } })
     nodes.append(g)
@@ -567,11 +625,16 @@ function renderFlow(d, first) {
   }
   const active = running(d) && !finished
   const steps = $('steps')
+  const wfMode = (d.runner?.run?.mode ?? null) === 'workflow'
+  steps.hidden = wfMode
   steps.classList.toggle('idle', !active)
   const r = d.runner ?? {}
   $('flow').classList.toggle('stopped', !r.running && !!r.stop)
-  $('flowLabel').textContent = replanning(d) ? 'Re-planning the graph' : r.running ? (finished ? 'Iteration finished' : 'Iteration in progress') : d.loop ? 'Last iteration' : 'Iteration'
-  $('flowMeta').textContent = r.run?.iteration
+  $('flowLabel').textContent = wfMode ? (r.running ? 'Workflow run in progress' : 'Last workflow run')
+    : replanning(d) ? 'Re-planning the graph' : r.running ? (finished ? 'Iteration finished' : 'Iteration in progress') : d.loop ? 'Last iteration' : 'Iteration'
+  $('flowMeta').textContent = wfMode
+    ? `${liveInstances(d).length} working · ${r.run?.iteration ?? 0}${r.run?.max ? `/${r.run.max}` : ''} started${r.running ? '' : r.stop ? ` · ${stopShort(r.stop)}` : ''}`
+    : r.run?.iteration
     ? `${r.run.iteration}${r.run.max ? `/${r.run.max}` : ''}${r.running ? '' : r.stop ? ` · ${stopShort(r.stop)}` : ''}`
     : d.loop ? '' : 'no loop log yet'
   steps.querySelectorAll('li').forEach((li) => {
@@ -785,6 +848,7 @@ function renderDetail(t) {
     <span class="pill ${stalled ? 'stalled' : s}">${stalled ? 'doing · stalled' : esc(s)}</span>${t.owner === 'human' && t.status !== 'dropped' ? '<span class="pill human">needs you</span>' : ''}
     ${t.commit ? `<div class="muted small" style="margin-top:8px"><code>${esc(t.commit.hash)}</code> ${ago(t.commit.date)} ago</div>` : ''}
     ${taskActions(t)}
+    ${workflowBlock(state.data, t)}
     ${t.notes ? `<h4>${NOTES_HEADING[t.status] ?? 'Notes'}</h4><div class="notes ${esc(t.status)}">${esc(t.notes)}</div>` : ''}
     ${t.depends_on.length ? `<h4>Depends on</h4><div class="deps">${t.depends_on.map((x) => `<a data-id="${esc(x)}">${esc(x)}</a>`).join('')}</div>` : ''}
     ${t.waits_on?.length && t.status === 'todo' ? `<div class="muted small" style="margin-top:6px">waiting on ${t.waits_on.map(esc).join(', ')}</div>` : ''}
@@ -793,6 +857,39 @@ function renderDetail(t) {
     ${t.spec ? `<h4>Spec</h4><code>${esc(t.spec)}</code>` : ''}
     ${t.body ? `<h4>Brief</h4><div class="brief">${esc(t.body)}</div>` : ''}`)
   el.querySelectorAll('.deps a').forEach((a) => (a.onclick = () => select(a.dataset.id)))
+  el.querySelectorAll('[data-wf-open]').forEach((a) => (a.onclick = () => setCanvas('workflow')))
+}
+
+// The task's own copy of the workflow: every step, which are done, which it is on, how each went.
+function workflowBlock(d, t) {
+  const w = wf(d)
+  if (!w) return ''
+  const i = instanceOf(d, t.id)
+  if (!i) {
+    return t.owner === 'agent' && t.status !== 'done' && t.status !== 'dropped'
+      ? `<h4>Workflow</h4><div class="muted small">Not started. Once it is ready, ▶ in <b>workflow</b> mode runs it through “${esc(w.definition.title ?? w.definition.name)}”.</div><a class="wflink" data-wf-open>See the workflow →</a>`
+      : ''
+  }
+  const live = running(d)
+  const rows = w.definition.steps.filter((s) => s.kind !== 'start').map((s) => {
+    const st = i.steps[s.id]
+    let cls = st?.state ?? 'pending'
+    if (s.id === i.step && i.state === 'running') cls = live ? 'now' : 'stalled'
+    if (s.id === i.step && i.state === 'waiting') cls = 'waiting'
+    if (s.kind === 'end') cls = i.state === 'merged' ? 'done' : 'pending'
+    if (!st && i.state === 'merged' && s.kind === 'approval') cls = 'skipped'
+    const agent = s.agent ? w.agents[s.agent] : null
+    const who = s.agent ? `${words(s.agent)}${s.model ? ` · ${shortModel(s.model)}` : ''}` : s.kind === 'approval' ? 'you' : s.kind === 'script' ? 'plain code' : ''
+    const v = st?.verdict
+    const res = cls === 'now' ? 'working on it now' : cls === 'stalled' ? 'cut off: nothing is running' : cls === 'waiting' ? esc(i.reason ?? 'waiting for you')
+      : cls === 'skipped' ? 'not needed' : st?.result ? `${esc(st.result)}${v?.findings?.length ? ` · ${v.findings.length} finding${v.findings.length === 1 ? '' : 's'}` : ''}${v?.sensitive ? ' · sensitive' : ''}${st.note ? ` · ${esc(st.note)}` : ''}` : ''
+    return `<li class="${cls}" ${agent ? `data-tip="step:${esc(s.id)}"` : ''}><b>${esc(s.label)}</b>${who ? `<span class="who">${esc(who)}</span>` : ''}${res ? `<span class="res">${res}</span>` : ''}</li>`
+  })
+  const tries = i.history.filter((h) => h.result === 'fail' || h.result === 'failed')
+  return `<h4>Workflow <span style="text-transform:none;letter-spacing:0">· attempt ${i.attempt}${i.branch ? ` · <code>${esc(i.branch)}</code>` : ''}</span></h4>
+    <ol class="wfsteps">${rows.join('')}</ol>
+    ${tries.length ? `<div class="muted small">Sent back ${tries.length} time${tries.length === 1 ? '' : 's'}: ${tries.map((h) => `${esc(words(h.agent ?? h.step))} (try ${h.attempt})`).join(', ')}</div>` : ''}
+    <a class="wflink" data-wf-open>See it in the whole workflow →</a>`
 }
 
 function showTab(name) {
@@ -837,6 +934,196 @@ function ago(iso) {
   if (s < 86400) return `${Math.round(s / 3600)}h`
   return `${Math.round(s / 86400)}d`
 }
+
+/* ---------- the workflow view ------------------------------------------------- */
+// The workflow drawn as a flowchart inside the loop that runs it. Each step shows how many tasks
+// are at it now. With a task selected, its own path is lit: done, now, failed, waiting.
+
+function setCanvas(which) {
+  state.canvas = which
+  render()
+}
+$('viewSwitch').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-canvas]')
+  if (b) setCanvas(b.dataset.canvas)
+})
+
+function renderCanvas(d) {
+  const w = wf(d)
+  if (!w && state.canvas === 'workflow') state.canvas = 'graph'
+  const onWf = state.canvas === 'workflow'
+  $('viewSwitch').hidden = !w
+  $('viewSwitch').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.canvas === state.canvas)))
+  $('graphTools').hidden = onWf
+  for (const id of ['graph', 'fx', 'stats']) $(id).style.visibility = onWf ? 'hidden' : ''
+  $('wfview').hidden = !onWf
+  if (onWf) renderWorkflowView(d, w)
+}
+
+const WF = { w: 236, h: 56, gapY: 40, gapX: 34 }
+
+function wfLayout(def) {
+  const forward = def.edges.filter((e) => !e.back)
+  const row = new Map()
+  const start = def.steps.find((s) => s.kind === 'start') ?? def.steps[0]
+  const visit = (id, r) => {
+    if ((row.get(id) ?? -1) >= r) return
+    row.set(id, r)
+    for (const e of forward.filter((x) => x.from === id)) visit(e.to, r + 1)
+  }
+  visit(start.id, 0)
+  def.steps.forEach((s) => { if (!row.has(s.id)) row.set(s.id, 0) })
+  const rows = []
+  for (const s of def.steps) (rows[row.get(s.id)] ??= []).push(s)
+  const width = Math.max(...rows.map((r) => r.length)) * (WF.w + WF.gapX) - WF.gapX
+  const pos = new Map()
+  rows.forEach((r, ri) => {
+    const rw = r.length * (WF.w + WF.gapX) - WF.gapX
+    r.forEach((s, ci) => pos.set(s.id, { x: (width - rw) / 2 + ci * (WF.w + WF.gapX), y: 96 + ri * (WF.h + WF.gapY) }))
+  })
+  return { pos, width, height: 96 + rows.length * (WF.h + WF.gapY) }
+}
+
+function renderWorkflowView(d, w) {
+  const def = w.definition
+  const { pos, width, height } = wfLayout(def)
+  const sel = state.selected ? instanceOf(d, state.selected) : null
+  const live = running(d)
+  const at = new Map()
+  for (const i of w.instances) {
+    const here = i.state === 'running' || i.state === 'stalled' ? i.step : i.state === 'waiting' ? 'approve' : null
+    if (here) (at.get(here) ?? at.set(here, []).get(here)).push(i)
+  }
+  const stateOf = (s) => {
+    if (!sel) return ''
+    const st = sel.steps[s.id]
+    if (s.id === sel.step && sel.state === 'running') return live ? 'st-now' : 'st-failed'
+    if (s.id === sel.step && sel.state === 'waiting') return 'st-waiting'
+    if (s.kind === 'start' || (s.kind === 'end' && sel.state === 'merged')) return 'st-done'
+    return st ? (st.state === 'failed' ? 'st-failed' : 'st-done') : 'st-pending'
+  }
+  const W = width + 200
+  // The loop around the workflow: a box above it and a dotted line from the end back up to it.
+  const nLive = liveInstances(d).length
+  const cap = def.settings?.parallel === 'auto' ? def.settings?.max_parallel : def.settings?.parallel
+  let svg = `<defs><marker id="wfar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5"/></marker>
+    <filter id="wfglow" x="-30%" y="-60%" width="160%" height="220%"><feDropShadow dx="0" dy="4" stdDeviation="7" flood-color="var(--doing-fill)" flood-opacity=".45"/></filter></defs>`
+  svg += `<g class="wfloop" data-tip="loop"><rect class="box" x="${(width - 420) / 2}" y="0" width="420" height="56" rx="28"></rect>
+    <text class="lbl" x="${width / 2}" y="23" text-anchor="middle">The loop · harness/bin/workflow.mjs</text>
+    <text x="${width / 2}" y="41" text-anchor="middle">${live ? `${nLive} task${nLive === 1 ? '' : 's'} going through it now` : 'not running'} · up to ${esc(cap ?? '?')} at once · ↻ takes every ready task</text></g>`
+  const startPos = pos.get(def.steps.find((s) => s.kind === 'start')?.id)
+  if (startPos) svg += `<path class="wfedge" d="M${width / 2},56 L${startPos.x + WF.w / 2},${startPos.y - 4}" marker-end="url(#wfar)"></path>`
+  // The way back round sits outside the retry lanes on the right; task names sit on the left.
+  const lanes = def.edges.filter((e) => e.back).length
+  const endStep = def.steps.find((s) => s.kind === 'end')
+  if (endStep) {
+    const e = pos.get(endStep.id)
+    const lx = width + 40 + lanes * 16
+    svg += `<path class="wfedge loop" d="M${e.x + WF.w},${e.y + WF.h / 2} L${lx},${e.y + WF.h / 2} L${lx},28 L${(width + 420) / 2 + 4},28" marker-end="url(#wfar)"></path>
+      <text class="wflabel" x="${lx + 6}" y="${(e.y + 28) / 2}">next task</text>`
+  }
+  let lane = 0
+  for (const e of def.edges) {
+    const a = pos.get(e.from), b = pos.get(e.to)
+    if (!a || !b) continue
+    const lit = sel && sel.steps[e.from] && (sel.steps[e.to] || e.to === sel.step)
+    if (e.back) {
+      const x = width + 22 + lane++ * 16
+      svg += `<path class="wfedge back" d="M${a.x + WF.w},${a.y + WF.h / 2} L${x},${a.y + WF.h / 2} L${x},${b.y + WF.h / 2 + 8} L${b.x + WF.w + 4},${b.y + WF.h / 2 + 8}" marker-end="url(#wfar)"></path>`
+      if (e.when) svg += `<text class="wflabel" x="${x + 4}" y="${a.y + WF.h / 2 - 4}">${esc(e.when)}</text>`
+      continue
+    }
+    const x1 = a.x + WF.w / 2, y1 = a.y + WF.h, x2 = b.x + WF.w / 2, y2 = b.y
+    const my = (y1 + y2) / 2
+    svg += `<path class="wfedge${lit ? ' lit' : ''}" d="M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2 - 4}" marker-end="url(#wfar)"></path>`
+    if (e.when) svg += `<text class="wflabel" x="${(x1 + x2) / 2 + 6}" y="${my + 4}">${esc(e.when)}</text>`
+  }
+  for (const s of def.steps) {
+    const { x, y } = pos.get(s.id)
+    const here = at.get(s.id) ?? []
+    const who = s.agent ? `${words(s.agent)}${s.model ? ` · ${shortModel(s.model)}` : ''}` : { start: 'a task is picked', end: '', script: 'plain code', decision: 'the runner decides', approval: 'you' }[s.kind] ?? ''
+    svg += `<g class="wfstep kind-${esc(s.kind)} ${s.agent ? `role-${esc(s.agent)}` : ''} ${stateOf(s)} ${state.wfStep === s.id ? 'picked' : ''}" data-step="${esc(s.id)}" data-tip="step:${esc(s.id)}" transform="translate(${x},${y})">
+      <rect class="box" width="${WF.w}" height="${WF.h}" rx="${s.kind === 'start' || s.kind === 'end' ? 28 : 12}"></rect>
+      ${s.agent ? `<rect class="bar" x="0" y="10" width="4" height="${WF.h - 20}" rx="2"></rect>` : ''}
+      <text class="lbl" x="16" y="24">${esc(clip(s.label, 30))}</text>
+      <text class="sub" x="16" y="42">${esc(who)}</text>
+      ${here.length ? `<g class="count" transform="translate(${WF.w - 30},${(WF.h - 22) / 2})"><rect width="22" height="22" rx="11"></rect><text x="11" y="15" text-anchor="middle">${here.length}</text></g>
+        <text class="chipt" x="-10" y="${WF.h / 2 + 4}" text-anchor="end">${esc(here.slice(0, 3).map((i) => i.task).join(', '))}${here.length > 3 ? ` +${here.length - 3}` : ''}</text>` : ''}
+    </g>`
+  }
+  const head = `<div class="head"><h3>${esc(def.title ?? def.name)}</h3>
+    <span>${w.run ? `last run ${esc(w.run.id)}${w.run.simulate ? ' (simulated agents)' : ''}${w.run.ended ? ` · ${esc(w.run.result ?? 'ended')}` : ' · running'}` : 'never run here yet'}</span>
+    ${sel ? `<span>Lit: <b>${esc(sel.task)}</b>, attempt ${sel.attempt}, ${esc(sel.state)}</span><a data-clear>show no task</a>` : '<span>Pick a task in the graph, or a step below, to see more.</span>'}</div>`
+  const picked = state.wfStep ? def.steps.find((s) => s.id === state.wfStep) : null
+  const info = picked ? stepInfo(d, w, picked, at.get(picked.id) ?? []) : ''
+  const html = `${head}<svg viewBox="-230 -10 ${W + 230} ${height + 20}" width="${W + 230}" height="${height + 20}">${svg}</svg>${info}`
+  const box = $('wfview')
+  if (box.dataset.html === html) return
+  box.innerHTML = html
+  box.dataset.html = html
+  box.querySelectorAll('[data-step]').forEach((g) => (g.onclick = () => { state.wfStep = state.wfStep === g.dataset.step ? null : g.dataset.step; render() }))
+  box.querySelectorAll('[data-task]').forEach((a) => (a.onclick = () => select(a.dataset.task)))
+  box.querySelector('[data-clear]')?.addEventListener('click', () => { state.selected = null; render() })
+}
+
+function stepInfo(d, w, s, here) {
+  const agent = s.agent ? w.agents[s.agent] : null
+  return `<div class="wfinfo"><h4>${esc(s.label)}</h4>
+    ${agent ? `<p><b>${esc(words(agent.name))}</b>${s.model ? ` · ${esc(s.model)}` : ''}: ${esc(agent.description)}</p>` : s.agent ? `<p>Agent <b>${esc(s.agent)}</b> (no .claude/agents/${esc(s.agent)}.md in this project)</p>` : ''}
+    ${s.note ? `<p>${esc(s.note)}</p>` : ''}
+    ${s.run ? `<p>Runs: <code>${esc(s.run)}</code></p>` : ''}
+    ${s.output ? `<p>Produces: ${esc(s.output)}</p>` : ''}
+    ${s.on_fail ? `<p>If it fails: ${esc(s.on_fail)}</p>` : ''}
+    ${here.length ? `<p>At this step now:</p><div class="tasks">${here.map((i) => `<a data-task="${esc(i.task)}">${esc(i.task)}${i.attempt > 1 ? ` · try ${i.attempt}` : ''}</a>`).join('')}</div>` : '<p class="muted">No task is at this step right now.</p>'}</div>`
+}
+
+/* ---------- hover card: what an agent, a step or the loop is ------------------------ */
+
+function tipFor(key) {
+  const d = state.data
+  const w = wf(d)
+  if (!w) return null
+  if (key === 'loop') {
+    return `<b>The loop</b><span class="who">harness/bin/workflow.mjs — plain code, not an agent</span>
+      <p>Takes every ready task (up to ${esc(w.definition.settings?.max_parallel ?? '?')} at once), runs each through the workflow in its own branch, and goes round again when one finishes. It stops when nothing is ready for an agent.</p>`
+  }
+  if (key.startsWith('step:')) {
+    const s = stepOf(d, key.slice(5))
+    if (!s) return null
+    const a = s.agent ? w.agents[s.agent] : null
+    return `<b>${esc(s.label)}</b><span class="who">${s.agent ? `${esc(words(s.agent))}${s.model ? ` · ${esc(shortModel(s.model))}` : ''}` : esc(s.kind)}</span>
+      ${a ? `<p>${esc(a.description)}</p>` : ''}${s.output ? `<p>Produces: ${esc(s.output)}</p>` : ''}`
+  }
+  if (key.startsWith('task:')) {
+    const i = instanceOf(d, key.slice(5))
+    if (!i) return null
+    const s = stepOf(d, i.step)
+    const a = i.agent ? w.agents[i.agent] : null
+    const t = d.tasks.find((x) => x.id === i.task)
+    return `<b>${esc(t?.title ?? i.task)}</b><span class="who">${i.state === 'waiting' ? 'waiting for you to approve' : `${esc(i.agent ? words(i.agent) : 'the runner')} · ${esc(s?.label ?? i.step)}`} · attempt ${i.attempt}${i.slot ? ` · slot ${esc(i.slot)}` : ''}</span>
+      ${i.state === 'waiting' ? `<p>${esc(i.reason ?? '')}</p>` : a ? `<p>${esc(a.description)}</p>` : ''}${i.branch ? `<p><code>${esc(i.branch)}</code></p>` : ''}`
+  }
+  return null
+}
+
+;(function hoverCard() {
+  const card = $('hovercard')
+  const wrap = card.parentElement
+  document.addEventListener('mouseover', (e) => {
+    const el = e.target.closest?.('[data-tip]')
+    const html = el && tipFor(el.dataset.tip)
+    if (!html) { card.hidden = true; return }
+    card.innerHTML = html
+    card.hidden = false
+    const r = wrap.getBoundingClientRect()
+    const b = el.getBoundingClientRect()
+    const left = Math.min(r.width - card.offsetWidth - 12, Math.max(12, b.left - r.left))
+    const below = b.bottom - r.top + 8
+    card.style.left = `${left}px`
+    card.style.top = `${below + card.offsetHeight > r.height ? b.top - r.top - card.offsetHeight - 8 : below}px`
+  })
+  wrap.addEventListener('mouseleave', () => { card.hidden = true })
+})()
 
 /* ---------- controls --------------------------------------------------------- */
 
@@ -915,6 +1202,7 @@ function renderControls(d) {
   if (pending === 'start') label.innerHTML = '<b>Starting…</b>'
   else if (pending === 'stop') label.innerHTML = '<b>Stopping…</b> signalling the loop and its agent'
   else if (on && replanning(d)) label.innerHTML = `<i></i><b>Re-planning</b> · before iteration ${iter}${max ? ` of ${max}` : ''} · ${ago(r.since)}`
+  else if (on && r.run?.mode === 'workflow') label.innerHTML = `<i></i><b>In progress</b> · workflow · ${liveInstances(d).length} working · ${iter}${max ? ` of ${max}` : ''} tasks started · ${ago(r.since)}`
   else if (on) label.innerHTML = `<i></i><b>In progress</b> · ${r.run?.mode ?? 'loop'} · iteration ${iter}${max ? ` of ${max}` : ''} · ${ago(r.since)}`
   else if (r.stop) label.innerHTML = `<b>Stopped</b> · ${esc(stopShort(r.stop))} · ${ago(r.stop.at)} ago`
   else label.innerHTML = c.script ? '<b>Not running</b> · press play to start the loop' : '<b>Not running</b>'
@@ -940,7 +1228,11 @@ $('runBtn').addEventListener('click', () => {
   const d = state.data
   if (!d) return
   if (!$('startPop').hidden || !$('stopPop').hidden) return closePops()
-  if (d.runner?.running) {
+  if (d.runner?.running && d.runner.run?.mode === 'workflow') {
+    const live = liveInstances(d)
+    $('stopWhat').innerHTML = `Every agent is cut off${live.length ? `, on ${live.map((i) => `<code>${esc(i.task)}</code>`).join(', ')}` : ''}. Their branches are kept, and the next run picks those tasks up again.`
+    openPop('stopPop', $('stopGo'))
+  } else if (d.runner?.running) {
     const doing = d.tasks.find((t) => t.status === 'doing')
     $('stopWhat').innerHTML = doing
       ? `The agent is cut off mid-iteration. <code>${esc(doing.id)}</code> stays in <b>doing</b>, and the next run picks it back up.`
@@ -960,7 +1252,18 @@ function iterations() {
   const n = Math.round(Number($('iters').value))
   return Math.min(200, Math.max(1, Number.isFinite(n) ? n : 10))
 }
-const updateCmd = () => { $('cmd').textContent = `./harness/bin/loop.sh ${mode} ${iterations()}` }
+// The workflow runner takes a number of tasks, not iterations, and the words say so.
+const updateCmd = () => {
+  const w = mode === 'workflow'
+  $('cmd').textContent = w ? `node harness/bin/workflow.mjs ${iterations()}` : `./harness/bin/loop.sh ${mode} ${iterations()}`
+  $('itersLabel').textContent = w ? 'Tasks to start' : 'Iterations'
+  $('startText').innerHTML = w
+    ? 'Every ready task goes through the workflow at once (up to the limit), each in its own branch: research, tests, build, gates, review, security review. Passing tasks merge themselves unless one needs you.'
+    : 'Each iteration is one fresh <code>claude -p</code> that does one task, verifies it and commits.'
+  $('startFine').textContent = w
+    ? 'It stops by itself when nothing is ready for an agent, at the spend limit, or on a usage limit.'
+    : 'It can stop sooner by itself: when only your tasks are left, or after two iterations without a commit.'
+}
 $('modes').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-mode]')
   if (!b) return

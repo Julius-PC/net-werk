@@ -46,6 +46,9 @@ const record = (fields) => {
 if (flag === '--send-back') {
   const note = rest.join(' ').trim() || 'Sent back without a note.'
   graph('set', id, 'todo', '--notes', `Sent back by a person: ${note}`)
+  const file = join('harness', 'graph', `${id}.md`)
+  execFileSync('git', ['add', file])
+  execFileSync('git', ['commit', '-qm', `workflow(${id}): sent back`, '-m', note, '--', file])
   record({ decision: 'sent back', note })
   console.log(`↺ ${id} → todo (the branch ${branch} is kept; the next builder continues from it)`)
 } else {

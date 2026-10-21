@@ -35,6 +35,7 @@
   --human: #c08cff;    --human-fill: #c08cff;
   --blocked: #ff6b6b;  --blocked-fill: #ff6b6b;
   --stalled: #ff9f5a;  --stalled-fill: #ff9f5a;
+  --review: #5fe3dc;   --review-fill: #5fe3dc;
   --dropped: #5c5754;
 
   --shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 12px 32px rgba(0,0,0,.35);
@@ -62,6 +63,7 @@
     --human: #8546df;   --human-fill: #d7bdff;
     --blocked: #cf3636; --blocked-fill: #ffb4b4;
     --stalled: #c8600f; --stalled-fill: #ffc690;
+    --review: #0c8a83;  --review-fill: #9eeee9;
     --dropped: #b4ada7;
     --shadow: 0 1px 2px rgba(0,0,0,.04), 0 10px 28px rgba(0,0,0,.06);
     --shadow-pop: 0 20px 50px rgba(0,0,0,.16);
@@ -81,6 +83,7 @@
   --human: #8546df;   --human-fill: #d7bdff;
   --blocked: #cf3636; --blocked-fill: #ffb4b4;
   --stalled: #c8600f; --stalled-fill: #ffc690;
+  --review: #0c8a83;  --review-fill: #9eeee9;
   --dropped: #b4ada7;
   --shadow: 0 1px 2px rgba(0,0,0,.04), 0 10px 28px rgba(0,0,0,.06);
   --shadow-pop: 0 20px 50px rgba(0,0,0,.16);
@@ -212,6 +215,8 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .pill.todo { background: var(--surface-3); color: var(--ink-2); }
 .pill.blocked { background: var(--blocked-fill); }
 .pill.human { background: var(--human-fill); }
+.pill.review { background: var(--review-fill); }
+.pill.approve { background: var(--human-fill); }
 .pill.dropped { background: transparent; color: var(--ink-3); border: 1px dashed var(--dropped); text-decoration: line-through; }
 
 /* ---------- canvas ------------------------------------------------------------ */
@@ -234,6 +239,8 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
   background-repeat: no-repeat;
 }
 .toggle { cursor: pointer; }
+.graphonly { display: flex; gap: 6px; align-items: center; }
+.graphonly[hidden] { display: none; }
 .toggle input, .follow input { position: absolute; opacity: 0; pointer-events: none; }
 .toggle input:checked + span, .follow input:checked + span { background: var(--invert); color: var(--on-invert); border-color: var(--invert); }
 .toggle input:focus-visible + span, .follow input:focus-visible + span { outline: 2px solid var(--ready); outline-offset: 2px; }
@@ -273,6 +280,12 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .node.doing.held .frame { stroke: var(--ready); stroke-dasharray: 2 4; filter: none; }
 .node.doing.held .dot, .node.doing.held .port { fill: var(--ready); animation: none; }
 .node.doing.held .underline { fill: none; }
+.node.review .dot, .node.review .port { fill: var(--review); }
+.node.review .frame { stroke: var(--review); stroke-width: 1.5; }
+.node.approve .dot, .node.approve .port { fill: var(--human); }
+.node.approve .frame { stroke: var(--human); stroke-width: 1.5; }
+.node.working .frame { filter: url(#glow); }
+.node.working .dot { animation: blink 1.2s ease-in-out infinite; }
 .node.human .frame { stroke: var(--human); stroke-dasharray: 4 3; }
 .node.human.done .frame { stroke: var(--line-2); stroke-dasharray: none; }
 .node.dropped { opacity: .5; }
@@ -286,6 +299,18 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .dim { opacity: .15; }
 .node.dropped.dim { opacity: .08; }
 
+/* The agent badge on a task a workflow is working on: who, and on which attempt. */
+.agent-badge { cursor: help; }
+.agent-badge rect { fill: var(--role, var(--doing-fill)); }
+.agent-badge text { font: 600 10px var(--sans); fill: var(--on-fill); pointer-events: none; }
+.role-researcher { --role: var(--ready-fill); }
+.role-test-writer { --role: var(--review-fill); }
+.role-builder { --role: var(--doing-fill); }
+.role-reviewer { --role: var(--done-fill); }
+.role-security-reviewer { --role: var(--stalled-fill); }
+.role-planner, .role-runner { --role: var(--surface-3); }
+.role-waiting { --role: var(--human-fill); }
+.role-stalled { --role: var(--stalled-fill); }
 .edge { fill: none; stroke: var(--edge); stroke-width: 1.1; transition: opacity .2s; }
 .edge.done { stroke: color-mix(in srgb, var(--done) 40%, var(--edge)); }
 .edge.dropped { stroke-dasharray: 3 4; opacity: .5; }
@@ -318,6 +343,7 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .dock-head { display: flex; justify-content: space-between; align-items: baseline; margin: 0 2px 12px; }
 #flowMeta { font-size: 12px; color: var(--ink-3); }
 .steps { list-style: none; margin: 0 2px; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); }
+.steps[hidden] { display: none; }
 .steps li { position: relative; padding: 18px 10px 0 0; min-width: 0; }
 .steps li::before {
   content: ""; position: absolute; left: 0; top: 0; width: 10px; height: 10px; border-radius: 50%;
@@ -441,6 +467,75 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .commits .t { cursor: pointer; }
 .commits .t::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--done); margin-right: 7px; vertical-align: 2px; }
 .loop { font-family: var(--mono); font-size: 11px; white-space: pre-wrap; margin: 8px 0 0; color: var(--ink-2); }
+
+/* ---------- workflows: view switch, hover card, the workflow view, a task's steps -------- */
+.viewswitch { display: flex; gap: 3px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 11px; padding: 2px; }
+.viewswitch[hidden] { display: none; }
+.viewswitch button { background: none; border: 0; border-radius: 9px; padding: 5px 10px; font-size: 12.5px; color: var(--ink-2); }
+.viewswitch button[aria-pressed="true"] { background: var(--invert); color: var(--on-invert); }
+.hovercard { position: absolute; z-index: 6; max-width: 300px; pointer-events: none; background: var(--surface); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow-pop); padding: 11px 13px; font-size: 12.5px; color: var(--ink-2); }
+.hovercard[hidden] { display: none; }
+.hovercard b { display: block; color: var(--ink); font-weight: 500; font-size: 13.5px; }
+.hovercard .who { display: block; color: var(--ink-3); font-size: 11.5px; margin-top: 1px; }
+.hovercard p { margin: 7px 0 0; }
+.hovercard code { font-size: 11px; }
+
+.wfview { position: absolute; inset: 0; overflow: auto; padding: 60px 20px 210px; }
+.wfview[hidden] { display: none; }
+.wfview .head { max-width: 760px; margin: 0 auto 12px; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; }
+.wfview .head h3 { margin: 0; font-size: 17px; font-weight: 500; }
+.wfview .head span { color: var(--ink-3); font-size: 12.5px; }
+.wfview .head a { color: var(--ready); cursor: pointer; font-size: 12.5px; }
+.wfview svg { display: block; margin: 0 auto; overflow: visible; }
+.wfstep { cursor: pointer; }
+.wfstep .box { fill: var(--surface); stroke: var(--line-2); stroke-width: 1; }
+.wfstep .bar { fill: var(--role, var(--surface-3)); }
+.wfstep .lbl { font: 500 13px var(--sans); fill: var(--ink); }
+.wfstep .sub { font: 400 11px var(--sans); fill: var(--ink-3); }
+.wfstep.kind-start .box, .wfstep.kind-end .box { fill: var(--surface-2); }
+.wfstep.kind-decision .box { stroke-dasharray: 4 3; }
+.wfstep.kind-approval .box { stroke: var(--human); stroke-dasharray: 4 3; }
+.wfstep.picked .box { stroke: var(--ink); stroke-width: 1.6; }
+.wfstep.st-done .box { stroke: var(--done); stroke-width: 1.5; }
+.wfstep.st-now .box { stroke: var(--doing); stroke-width: 2; filter: url(#wfglow); }
+.wfstep.st-failed .box { stroke: var(--blocked); stroke-width: 1.5; }
+.wfstep.st-waiting .box { stroke: var(--human); stroke-width: 2; stroke-dasharray: none; }
+.wfstep.st-pending { opacity: .45; }
+.wfstep .count rect { fill: var(--doing-fill); }
+.wfstep .count text { font: 600 11px var(--sans); fill: var(--on-fill); }
+.wfstep .chipt { font: 400 10.5px var(--mono); fill: var(--ink-2); }
+.wfedge { fill: none; stroke: var(--edge); stroke-width: 1.2; }
+.wfedge.back { stroke: var(--stalled); stroke-dasharray: 5 4; }
+.wfedge.loop { stroke: var(--ink-3); stroke-dasharray: 2 5; }
+.wfedge.lit { stroke: var(--done); stroke-width: 1.8; }
+.wflabel { font: 400 11px var(--sans); fill: var(--ink-3); }
+.wfloop .box { fill: var(--surface-2); stroke: var(--ink-3); stroke-dasharray: 2 4; }
+.wfloop text { font: 400 12px var(--sans); fill: var(--ink-2); }
+.wfloop .lbl { font-weight: 500; fill: var(--ink); font-size: 13px; }
+.wfinfo { max-width: 760px; margin: 16px auto 0; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; font-size: 13px; color: var(--ink-2); }
+.wfinfo h4 { margin: 0 0 4px; color: var(--ink); font-size: 14px; font-weight: 500; }
+.wfinfo p { margin: 6px 0 0; }
+.wfinfo .tasks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.wfinfo .tasks a, .wflink { cursor: pointer; font-family: var(--mono); font-size: 11px; padding: 4px 8px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; color: var(--ink-2); }
+.wflink { display: inline-block; margin-top: 10px; font-family: var(--sans); font-size: 12px; }
+
+.wfsteps { list-style: none; margin: 0; padding: 0 0 0 4px; display: grid; gap: 0; }
+.wfsteps li { position: relative; padding: 0 0 10px 20px; font-size: 13px; color: var(--ink-2); }
+.wfsteps li::before { content: ""; position: absolute; left: 0; top: 4px; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--ink-3); background: var(--surface); }
+.wfsteps li:not(:last-child)::after { content: ""; position: absolute; left: 5px; top: 15px; bottom: 0; width: 1px; background: var(--line-2); }
+.wfsteps li b { color: var(--ink); font-weight: 500; }
+.wfsteps li .who { color: var(--ink-3); font-size: 11.5px; margin-left: 6px; }
+.wfsteps li .res { display: block; font-size: 12px; color: var(--ink-3); }
+.wfsteps li.done::before { background: var(--done); border-color: var(--done); }
+.wfsteps li.now::before { background: var(--doing); border-color: var(--doing); animation: beacon 1.4s ease-out infinite; }
+.wfsteps li.failed::before { background: var(--blocked); border-color: var(--blocked); }
+.wfsteps li.waiting::before { background: var(--human); border-color: var(--human); }
+.wfsteps li.stalled::before { background: var(--stalled); border-color: var(--stalled); }
+.wfsteps li.pending, .wfsteps li.skipped { opacity: .5; }
+.run .instances { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 4px; }
+.run .instances li { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; background: var(--surface-2); border-radius: 9px; padding: 6px 9px; cursor: pointer; }
+.run .instances li span { color: var(--ink-3); white-space: nowrap; }
+.gates li.approve .t::before { background: var(--human); box-shadow: 0 0 0 3px color-mix(in srgb, var(--human) 25%, transparent); }
 
 @media (max-width: 1180px) {
   body { grid-template: "top" auto "rail" auto "canvas" 78vh "inspector" 60vh / 1fr; height: auto; overflow: auto; }

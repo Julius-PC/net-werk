@@ -226,6 +226,7 @@ function cmdNext({ tasks, byId, problems }, all) {
       human: ready.filter((t) => t.owner === 'human').map((t) => t.id),
       blocked: tasks.filter((t) => t.status === 'blocked').map((t) => t.id),
       in_progress: tasks.filter((t) => ['doing', 'review', 'approve'].includes(t.status)).map((t) => t.id),
+      claimed: tasks.filter((t) => (t.status === 'doing' || t.status === 'review') && t.claimed_by).map((t) => t.id),
       done: tasks.every((t) => t.status === 'done' || t.status === 'dropped'),
     }))
     return

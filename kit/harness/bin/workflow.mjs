@@ -116,7 +116,12 @@ async function main() {
   raw(`── loop: mode=workflow max=${settings.max_tasks_per_run} ──`)
   if (!simulate && !(await run('sh', ['-c', 'command -v claude'])).ok) { raw('claude CLI not found — stopping.'); process.exit(2) }
   if ((await graph('validate')).code !== 0) { raw('graph is unhappy (exit 1) — stopping so it can be fixed by hand.'); process.exit(1) }
-  emit('run-start', { workflow: workflow.name, settings, base, simulate })
+  // Tasks an earlier run was holding when it was stopped go back to the queue. Their branch and
+  // worktree are kept, so the next builder continues from what was already committed there.
+  const left = JSON.parse((await graph('next', '--all')).stdout || '{}').claimed ?? []
+  for (const id of left) await graph('set', id, 'todo', '--notes', 'An earlier workflow run stopped while working on this task; picked up again.')
+  emit('run-start', { workflow: workflow.name, settings, base, simulate, resumed: left })
+  if (left.length) say(`» picked up again after an earlier run stopped: ${left.join(', ')}`)
   say(`» workflow ${workflow.name}: up to ${settings.parallel === 'auto' ? settings.max_parallel : settings.parallel} tasks at once, base branch ${base}${simulate ? ' (simulated agents)' : ''}`)
 
   const agents = {}
