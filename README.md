@@ -106,8 +106,35 @@ project (it never overwrites existing files):
 | `bin/verify.mjs` | the gates every task must pass — add your tests, build and checks |
 | `schema/task.schema.json` | what a task file may contain |
 | `prompts/build.md`, `plan.md` | what one iteration does, and how the graph is re-derived from the specs |
+| `workflow.json`, `bin/workflow.mjs` | the agent workflow: several tasks at once, each through research, tests, build, gates, review and security review (below) |
+| `bin/approve.mjs` | merge a task the workflow left waiting for you, or send it back with a note |
+
+`init` also copies six agents into `.claude/agents/`, where Claude Code finds them in your own
+sessions too: `planner`, `researcher`, `test-writer`, `builder`, `reviewer` and
+`security-reviewer`. Each reads the project's `CLAUDE.md`, so a project's own rules (privacy,
+money, licences) reach every agent without changing the kit.
 
 The specs, the tasks, and each project's rules and gates are the plan's to write.
+
+### Agent workflows: several tasks at once, each checked twice
+
+The loop (`loop.sh`) runs one agent per task, one task at a time, and that agent checks its own
+work. The workflow runner (`workflow.mjs`, ▶ in **workflow** mode) runs the steps in
+`harness/workflow.json` instead:
+
+| | Loop | Workflow |
+| --- | --- | --- |
+| Tasks at once | one | every ready task, up to `max_parallel` (default 4) |
+| Where it builds | the current branch | one git worktree and branch per task (`wf/<id>`) |
+| Agents per task | one | researcher, test writer, builder, reviewer, security reviewer |
+| Who checks the work | the same agent, through the gates | the gates, then a reviewer and a security reviewer that did not write it |
+| A failed check | the agent fixes it | the findings go into the task's notes and a new builder tries again, up to `attempts`, then the task is blocked |
+| When it lands | when the agent commits | merged automatically, unless the security reviewer marks it sensitive or the merge conflicts; then it waits in `approve` for you |
+
+Two task statuses come with it: `review` (built on its branch, being checked) and `approve`
+(passed, waiting for you). Each run writes `harness/runs/<run>/events.jsonl`; net-werk reads it to
+show which agent is on which task. Nothing is pushed. `net-werk demo` runs the real runner with
+simulated agents, so you can watch it without calling a model.
 
 ## Use it on your projects
 
@@ -194,6 +221,7 @@ claude -p "$(cat "$PROMPT")" --output-format stream-json --verbose | node harnes
 | Dock | Orient → Implement → Verify → Commit for the current iteration, inferred from its tool calls, and a lane of those calls |
 | Controls | ▶ opens a popover to pick the mode and number of iterations; ■ stops a running loop after a confirm. Zoom, fit (⤢) and **Focus** (◎) |
 | Inspector | the selected task, recent commits (`task(<id>): …` commits link to their task), and the raw loop log |
+| Workflow (projects with `harness/workflow.json`) | on the graph, a badge on each task naming the agent working on it; in the inspector, that task's own copy of the workflow, step by step; a **Graph \| Workflow** switch that draws the workflow inside the loop, with how many tasks are at each step; hover any agent, step or the loop for what it is; **Approve** and **Send back** for tasks waiting for you |
 
 In the graph: **green ✓** done · **yellow, glowing** being built now · **blue** ready ·
 **grey** waiting on earlier tasks · **dashed purple with a "you" tag** yours · **red** blocked ·

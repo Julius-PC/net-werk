@@ -33,13 +33,21 @@
 
   <main class="canvas-wrap">
     <div class="toolbar">
-      <label class="toggle"><input type="checkbox" id="hideDone"><span>Hide finished</span></label>
-      <label class="toggle"><input type="checkbox" id="onlyHuman"><span>Only mine</span></label>
-      <select id="phase" aria-label="Phase"><option value="">All phases</option></select>
+      <div class="viewswitch" id="viewSwitch" role="group" aria-label="View" hidden>
+        <button type="button" data-canvas="graph" aria-pressed="true">Graph</button>
+        <button type="button" data-canvas="workflow" aria-pressed="false">Workflow</button>
+      </div>
+      <span class="graphonly" id="graphTools">
+        <label class="toggle"><input type="checkbox" id="hideDone"><span>Hide finished</span></label>
+        <label class="toggle"><input type="checkbox" id="onlyHuman"><span>Only mine</span></label>
+        <select id="phase" aria-label="Phase"><option value="">All phases</option></select>
+      </span>
     </div>
     <svg id="graph" role="img" aria-label="Task dependency graph"></svg>
     <svg id="fx" aria-hidden="true"></svg>
+    <div class="wfview" id="wfview" hidden></div>
     <div class="stats" id="stats"></div>
+    <div class="hovercard" id="hovercard" role="tooltip" hidden></div>
 
     <section class="dock" id="flow" aria-label="Current iteration">
       <div class="dock-head"><span class="eyebrow" id="flowLabel">Iteration</span><span id="flowMeta"></span></div>
@@ -63,10 +71,10 @@
 
       <div class="pop" id="startPop" role="dialog" aria-labelledby="startTitle" hidden>
         <h3 id="startTitle">Run the loop</h3>
-        <p>Each iteration is one fresh <code>claude -p</code> that does one task, verifies it and commits.</p>
+        <p id="startText">Each iteration is one fresh <code>claude -p</code> that does one task, verifies it and commits.</p>
         <label class="f" id="modeLabel">Mode</label>
         <div class="seg" id="modes" role="group" aria-labelledby="modeLabel"></div>
-        <label class="f" for="iters">Iterations</label>
+        <label class="f" for="iters" id="itersLabel">Iterations</label>
         <div class="stepper">
           <button type="button" id="itersDown" aria-label="One fewer">−</button>
           <input type="number" id="iters" min="1" max="200" value="10" inputmode="numeric">
@@ -74,7 +82,7 @@
           <span class="quick"><button type="button" data-n="1">1</button><button type="button" data-n="5">5</button><button type="button" data-n="10">10</button><button type="button" data-n="20">20</button></span>
         </div>
         <code class="cmd" id="cmd"></code>
-        <p class="fine">It can stop sooner by itself: when only your tasks are left, or after two iterations without a commit.</p>
+        <p class="fine" id="startFine">It can stop sooner by itself: when only your tasks are left, or after two iterations without a commit.</p>
         <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" type="button" id="startGo">Start</button></div>
       </div>
 

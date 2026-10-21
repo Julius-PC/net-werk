@@ -15,6 +15,8 @@
 //   net-werk stop [path]
 //   net-werk done <path> <task>   mark one of your (owner: human) tasks done, and commit it
 //   net-werk unblock <path> <task> [--note "what you provided"]
+//   net-werk approve <path> <task>   merge a task the workflow left waiting for you
+//   net-werk send-back <path> <task> [--note "what to change"]
 //   net-werk add <path> | remove <path> | list
 //   net-werk install              run at login via launchd (uninstall | status)
 
@@ -26,7 +28,7 @@ import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isHarness, snapshot, signature, loopProcesses, real } from '../lib/project.mjs'
 import { writeDemo, seedHistory } from '../lib/demo.mjs'
-import { controls, startLoop, stopLoop, markTask } from '../lib/control.mjs'
+import { controls, startLoop, stopLoop, markTask, decideTask } from '../lib/control.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PUBLIC = join(HERE, '..', 'public')
@@ -108,6 +110,18 @@ function serve(port, readOnly) {
       try {
         const result = act[2] === 'start' ? await startLoop(root, await body(req), CONFIG_DIR) : await stopLoop(root)
         return json(res, 200, result)
+      } catch (err) {
+        return json(res, err.status ?? 500, { error: err.message })
+      }
+    }
+    const decide = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/(approve|send-back)$/)
+    if (decide) {
+      if (req.method !== 'POST' || !writeOk(req)) return json(res, 403, { error: 'forbidden' })
+      if (readOnly) return json(res, 403, { error: 'this server was started with --read-only' })
+      const root = bySlug(decodeURIComponent(decide[1]))
+      if (!root) return json(res, 404, { error: 'no such project' })
+      try {
+        return json(res, 200, decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
       } catch (err) {
         return json(res, err.status ?? 500, { error: err.message })
       }
@@ -319,7 +333,7 @@ async function loopCommand(action, root, port, payload = {}) {
     process.exit(1)
   }
   console.log(action === 'start'
-    ? `▶ started: ./harness/bin/loop.sh ${out.mode} ${out.iterations} (pid ${out.pid}) — watch at ${base(port)}/p/${encodeURIComponent(slugOf(root))}`
+    ? `▶ started: ${out.mode === 'workflow' ? `node harness/bin/workflow.mjs ${out.iterations}` : `./harness/bin/loop.sh ${out.mode} ${out.iterations}`} (pid ${out.pid}) — watch at ${base(port)}/p/${encodeURIComponent(slugOf(root))}`
     : `■ stopped (${out.stopped} process${out.stopped === 1 ? '' : 'es'})`)
 }
 
@@ -372,11 +386,20 @@ function copyKit(root) {
   mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
   mkdirSync(join(root, 'specs'), { recursive: true })
   copy(kit, join(root, 'harness'))
+  // The agents the workflow runs (planner, researcher, test writer, builder, reviewer, security
+  // reviewer) go where Claude Code looks for them, so they also work in your own sessions.
+  mkdirSync(join(root, '.claude', 'agents'), { recursive: true })
+  copy(join(HERE, '..', 'kit', 'claude', 'agents'), join(root, '.claude', 'agents'))
   const ignore = join(root, '.gitignore')
-  const ignored = existsSync(ignore) ? readFileSync(ignore, 'utf8') : ''
-  if (!ignored.split('\n').includes('harness/.loop.log')) {
-    appendFileSync(ignore, `${ignored && !ignored.endsWith('\n') ? '\n' : ''}# the loop's live log, tailed by net-werk\nharness/.loop.log\n`)
-    made.push(ignore + ' (+ harness/.loop.log)')
+  for (const [path, why] of [
+    ['harness/.loop.log', "the loop's live log, tailed by net-werk"],
+    ['harness/runs/', "the workflow's run events, agent logs and research notes"],
+    ['harness/.worktrees/', 'one git worktree per task the workflow is building'],
+  ]) {
+    const ignored = existsSync(ignore) ? readFileSync(ignore, 'utf8') : ''
+    if (ignored.split('\n').includes(path)) continue
+    appendFileSync(ignore, `${ignored && !ignored.endsWith('\n') ? '\n' : ''}# ${why}\n${path}\n`)
+    made.push(`${ignore} (+ ${path})`)
   }
   return { made, kept }
 }
@@ -427,6 +450,26 @@ async function taskCommand(root, id, to, note, port) {
   }
   console.log(`${to === 'done' ? '✓' : '↺'} ${id} → ${out.status}${out.committed ? ' (committed)' : ''}`)
   if (out.warning) console.log(`  ! ${out.warning}`)
+}
+
+async function decideCommand(root, id, decision, note, port) {
+  if (!id) {
+    console.error(`usage: net-werk ${decision} <path> <task-id>${decision === 'send-back' ? ' [--note "what to change"]' : ''}`)
+    process.exit(2)
+  }
+  register(root)
+  await ensureServer(port)
+  const res = await fetch(`${base(port)}/api/projects/${encodeURIComponent(slugOf(root))}/tasks/${encodeURIComponent(id)}/${decision}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
+    body: JSON.stringify({ note }),
+  })
+  const out = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    console.error(`✗ ${out.error ?? `HTTP ${res.status}`}`)
+    process.exit(1)
+  }
+  console.log(out.said || `${decision === 'approve' ? '✓' : '↺'} ${id}`)
 }
 
 // A plain-text read of a project, for terminals and for agents: what's done, what's in doing,
@@ -519,6 +562,12 @@ switch (cmd) {
   case 'unblock':
     taskCommand(rootArg(), positional[1], 'todo', flag('note', ''), PORT)
     break
+  case 'approve':
+    decideCommand(rootArg(), positional[1], 'approve', null, PORT)
+    break
+  case 'send-back':
+    decideCommand(rootArg(), positional[1], 'send-back', flag('note', ''), PORT)
+    break
   case 'install':
     launchdInstall(PORT, args.includes('--read-only'))
     break
@@ -529,6 +578,6 @@ switch (cmd) {
     launchdStatus(PORT)
     break
   default:
-    console.error(`unknown command '${cmd}'. try: serve | open | demo | init | info | start | stop | done | unblock | add | remove | list | install | uninstall | status`)
+    console.error(`unknown command '${cmd}'. try: serve | open | demo | init | info | start | stop | done | unblock | approve | send-back | add | remove | list | install | uninstall | status`)
     process.exit(2)
 }
