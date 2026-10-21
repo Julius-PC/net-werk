@@ -579,25 +579,25 @@ For a sense of size (not a plan to start yet):
 - `lib/demo.mjs`: a simulated workflow run so `net-werk demo` shows the tab without calling a
   model.
 
-### Shown inside Keng
+### Showing net-werk inside another dashboard
 
-JC's own control app, Keng (`127.0.0.1:8787`, private), is becoming the one place he opens:
-Overview, Brain, Workflows, **Builds**, Finance and dashboards. net-werk appears there as the
-Builds section. The code stays separate: net-werk remains its own public repo and its own
-process, and Keng only displays it and reads from it.
+net-werk is a stand-alone, general-purpose harness visualiser. Someone with their own local
+dashboard may want it as one section of that dashboard. That works without merging any code:
+net-werk stays its own process, and the other dashboard only displays it and reads from it.
+Nothing specific to one person's dashboard goes into net-werk; anything added for this must be
+useful to every user.
 
-- **The Builds section frames net-werk's own page.** Its buttons keep talking to net-werk's own
-  server, so the existing `X-Net-Werk` header and same-origin checks still apply unchanged.
-- **Keng's Overview reads net-werk's existing JSON** (`GET /api/projects` and
-  `GET /api/projects/<slug>`) from Keng's server, and lists anything waiting on JC (tasks to
-  approve, his own tasks, blocked tasks) next to Keng's own items, each linking to that project
-  in the Builds section. If net-werk is not running, the Overview says so instead of showing
-  nothing.
+- **Display: frame net-werk's own page.** Its buttons keep talking to net-werk's own server, so
+  the `X-Net-Werk` header and same-origin checks still apply unchanged.
+- **Read: the existing JSON** (`GET /api/projects` and `GET /api/projects/<slug>`), fetched from
+  the other dashboard's server. It gives each project's state, why its loop stopped, and the
+  tasks waiting on a person (to approve, the person's own tasks, blocked tasks). If net-werk is
+  not running, the request fails, and the dashboard should say so rather than show nothing.
 - **One change in net-werk:** today it sends no framing header, so any web page could frame it
   and lead a click onto ▶ or Approve. It should send
-  `Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:8787 http://localhost:8787`,
-  with the allowed origins configurable (for example `NET_WERK_FRAME_ANCESTORS`) so a public
-  user who frames nothing can leave it at `'self'`.
+  `Content-Security-Policy: frame-ancestors 'self'` by default, plus any origins listed in a
+  setting (for example `NET_WERK_FRAME_ANCESTORS="http://127.0.0.1:8787"`). A user who frames
+  nothing changes nothing.
 
 ## Decisions needed before building
 
