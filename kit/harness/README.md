@@ -7,6 +7,7 @@ kit; `net-werk open .` shows it live.
 
 ```bash
 ./harness/bin/loop.sh build 10        # up to 10 iterations; stops early by itself
+node harness/bin/workflow.mjs 8       # the agent workflow: up to 8 tasks, several at once
 node harness/bin/graph.mjs status     # where the build is
 node harness/bin/graph.mjs next       # the one task to do now
 node harness/bin/graph.mjs validate   # schema + DAG check
@@ -21,6 +22,9 @@ node harness/bin/verify.mjs           # the gates
 | `bin/loop.sh` | the loop; re-plans first whenever `specs/` changed since the last `plan:` commit |
 | `bin/verify.mjs` | the gates — add this project's tests and checks |
 | `.loop.log` | the loop's output (gitignored), tailed by net-werk |
+| `workflow.json`, `bin/workflow.mjs` | the agent workflow: every ready task at once, each in its own worktree, through research, tests, build, gates, review and security review |
+| `bin/approve.mjs` | merge a task waiting in `approve`, or send it back with a note |
+| `runs/` | each workflow run's events, agent logs and research notes (gitignored) |
 
 `owner: human` tasks are gates the loop can't pass (credentials, money, taste); it stops at
 them. `doing` is a lock on the task being worked on; `dropped` means superseded — terminal,

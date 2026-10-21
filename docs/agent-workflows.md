@@ -1,9 +1,24 @@
 # Agent workflows: a planner, builders and a reviewer
 
-Status: **design for review. Nothing here is built yet.** This document explains the pattern,
-shows one long task going through it, lists what to set up in Claude Code, and proposes an
-"Agent workflows" tab for net-werk. The decisions that need an answer before any code is written
-are at the end.
+Status: **built, first version (2026-10-21).** `kit/harness/bin/workflow.mjs` runs it,
+`kit/claude/agents/` holds the agents, and the page shows it (a badge per working task, each task's
+own steps in the inspector, and a Graph | Workflow switch). The choices made, against the
+decisions listed at the end:
+
+- **Agents:** six, not three. A researcher (background, and the best way to do the task) and a
+  test writer (tests from the acceptance lines, before the build) run before the builder, and a
+  security reviewer runs after the reviewer, on every task.
+- **Tasks at once:** every ready task, capped by `max_parallel` (4).
+- **Approval:** a task merges itself when both reviewers pass, unless the security reviewer marks
+  it sensitive or the merge conflicts; then it waits in `approve`. Settable in `workflow.json`
+  (`merge`: `auto-unless-sensitive`, `always`, `never`).
+- **Retries:** a failed check goes back to a new builder, up to `attempts` (2), then blocked.
+- **Approve:** merges locally; nothing is pushed.
+- **Models:** Opus for the planner and both reviewers, Sonnet for the rest.
+- **The loop stays:** `build` mode is unchanged; `workflow` is another mode for ▶.
+
+Where this document and the code differ, the code is right. The rest of the text below is the
+design as it was proposed.
 
 ## Contents
 
