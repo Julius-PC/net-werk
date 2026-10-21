@@ -333,7 +333,7 @@ async function loopCommand(action, root, port, payload = {}) {
     process.exit(1)
   }
   console.log(action === 'start'
-    ? `▶ started: ./harness/bin/loop.sh ${out.mode} ${out.iterations} (pid ${out.pid}) — watch at ${base(port)}/p/${encodeURIComponent(slugOf(root))}`
+    ? `▶ started: ${out.mode === 'workflow' ? `node harness/bin/workflow.mjs ${out.iterations}` : `./harness/bin/loop.sh ${out.mode} ${out.iterations}`} (pid ${out.pid}) — watch at ${base(port)}/p/${encodeURIComponent(slugOf(root))}`
     : `■ stopped (${out.stopped} process${out.stopped === 1 ? '' : 'es'})`)
 }
 
