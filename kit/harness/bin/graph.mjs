@@ -5,8 +5,11 @@
 //   node harness/bin/graph.mjs validate      schema + DAG check (run in CI and before every commit)
 //   node harness/bin/graph.mjs next          the one task to do now (exit 3: only human work
 //                                          left; exit 4: every task is done)
+//   node harness/bin/graph.mjs next --all    every ready agent task, as JSON (for the workflow runner)
+//   node harness/bin/graph.mjs brief <id>    one task's brief
 //   node harness/bin/graph.mjs status        where the build is
-//   node harness/bin/graph.mjs set <id> <status> [--notes "..."]
+//   node harness/bin/graph.mjs set <id> <status> [--notes "..."] [--claim <slot>] [--branch <b>]
+//                                          [--attempts <n>] [--sensitive "why"]
 //                                          status 'dropped' = superseded, not done; needs --notes
 //   node harness/bin/graph.mjs mermaid       graph as a mermaid diagram
 
@@ -62,7 +65,7 @@ function parseFrontmatter(raw, file) {
 const unquote = (s) => s.replace(/^["'](.*)["']$/, '$1')
 
 function serialize(task, body) {
-  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'depends_on', 'spec', 'verify', 'artifacts', 'acceptance', 'notes']
+  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'depends_on', 'spec', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'notes']
   const lines = ['---']
   for (const key of order) {
     const value = task[key]
@@ -165,7 +168,9 @@ function load() {
   }
   problems.push(...findCycles(tasks, byId))
 
-  const doing = tasks.filter((t) => t.status === 'doing')
+  // The single loop holds at most one unclaimed `doing`. The workflow runner may hold several,
+  // each claimed by one of its slots, because each is built in its own worktree.
+  const doing = tasks.filter((t) => t.status === 'doing' && !t.claimed_by)
   if (doing.length > 1) problems.push(`more than one task in progress: ${doing.map((t) => t.id).join(', ')}`)
 
   return { tasks, byId, problems }
@@ -207,20 +212,33 @@ function cmdValidate({ tasks, problems }) {
   console.log(`✓ ${tasks.length} tasks, graph is valid`)
 }
 
-function cmdNext({ tasks, byId, problems }) {
+function cmdNext({ tasks, byId, problems }, all) {
   if (problems.length) {
     console.error('✗ graph is invalid — run `validate` and fix it before asking for work.')
     process.exit(1)
   }
 
-  const inProgress = tasks.find((t) => t.status === 'doing')
+  const byPriority = (a, b) => a.priority - b.priority || a.id.localeCompare(b.id)
+  if (all) {
+    const ready = tasks.filter((t) => isReady(t, byId))
+    console.log(JSON.stringify({
+      ready: ready.filter((t) => t.owner === 'agent').sort(byPriority).map((t) => t.id),
+      human: ready.filter((t) => t.owner === 'human').map((t) => t.id),
+      blocked: tasks.filter((t) => t.status === 'blocked').map((t) => t.id),
+      in_progress: tasks.filter((t) => ['doing', 'review', 'approve'].includes(t.status)).map((t) => t.id),
+      done: tasks.every((t) => t.status === 'done' || t.status === 'dropped'),
+    }))
+    return
+  }
+
+  const inProgress = tasks.find((t) => t.status === 'doing' && !t.claimed_by)
   if (inProgress) {
     console.log(brief(inProgress, 'RESUME — this task was already in progress'))
     return
   }
 
   const ready = tasks.filter((t) => isReady(t, byId))
-  const mine = ready.filter((t) => t.owner === 'agent').sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))
+  const mine = ready.filter((t) => t.owner === 'agent').sort(byPriority)
 
   if (mine.length === 0) {
     const gates = ready.filter((t) => t.owner === 'human')
@@ -261,7 +279,7 @@ function brief(task, header) {
 }
 
 function cmdStatus({ tasks, byId, problems }) {
-  const icon = { done: '●', doing: '◐', todo: '○', blocked: '✗', dropped: '⊘' }
+  const icon = { done: '●', doing: '◐', review: '◑', approve: '◎', todo: '○', blocked: '✗', dropped: '⊘' }
   // Phases in the order they first appear, so any phase names work.
   const order = [...new Set(tasks.map((t) => t.phase ?? 'other'))]
 
@@ -284,14 +302,16 @@ function cmdStatus({ tasks, byId, problems }) {
   if (problems.length) console.log(`✗ ${problems.length} graph problem(s) — run validate`)
 }
 
-function cmdSet({ tasks, byId }, id, status, notes) {
+function cmdSet({ tasks, byId }, id, status, flags) {
+  const { notes, claim, branch, attempts, sensitive } = flags
   const task = byId.get(id)
   if (!task) throw new Error(`no such task: ${id}`)
   if (!SCHEMA.properties.status.enum.includes(status)) {
     throw new Error(`status must be one of ${SCHEMA.properties.status.enum.join(' | ')}`)
   }
   if (status === 'doing') {
-    const other = tasks.find((t) => t.status === 'doing' && t.id !== id)
+    // Only the single loop's lock is exclusive; a claimed task lives in its own worktree.
+    const other = !claim && tasks.find((t) => t.status === 'doing' && !t.claimed_by && t.id !== id)
     if (other) throw new Error(`${other.id} is already in progress — finish or release it first`)
     const unmet = task.depends_on.filter((d) => byId.get(d)?.status !== 'done')
     if (unmet.length) throw new Error(`${id} depends on unfinished task(s): ${unmet.join(', ')}`)
@@ -302,12 +322,32 @@ function cmdSet({ tasks, byId }, id, status, notes) {
   const { _file, _body, ...rest } = task
   rest.status = status
   if (notes) rest.notes = notes
+  if (claim) rest.claimed_by = claim
+  if (status !== 'doing' && status !== 'review') delete rest.claimed_by
+  if (branch) rest.branch = branch
+  if (attempts !== null && attempts !== undefined) rest.attempts = Number(attempts)
+  if (sensitive) rest.sensitive = sensitive
+  if (status === 'todo') delete rest.sensitive
   writeFileSync(_file, serialize(rest, _body))
   console.log(`${id}: ${status}${notes ? ` (${notes})` : ''}`)
 }
 
+// `--notes` takes every word up to the next flag, so notes need no quoting from a shell script.
+function parseFlags(args) {
+  const names = ['notes', 'claim', 'branch', 'attempts', 'sensitive']
+  const flags = {}
+  let key = null
+  for (const a of args) {
+    const m = a.match(/^--([a-z]+)$/)
+    if (m && names.includes(m[1])) { key = m[1]; flags[key] = []; continue }
+    if (key) flags[key].push(a)
+  }
+  for (const k of Object.keys(flags)) flags[k] = flags[k].join(' ') || null
+  return flags
+}
+
 function cmdMermaid({ tasks }) {
-  const style = { done: ':::done', doing: ':::doing', blocked: ':::blocked', dropped: ':::dropped', todo: '' }
+  const style = { done: ':::done', doing: ':::doing', review: ':::doing', approve: ':::doing', blocked: ':::blocked', dropped: ':::dropped', todo: '' }
   console.log('```mermaid\ngraph TD')
   for (const t of tasks) {
     console.log(`  ${t.id}["${t.title}"]${style[t.status]}`)
@@ -328,17 +368,18 @@ const graph = load()
 try {
   switch (cmd) {
     case 'validate': cmdValidate(graph); break
-    case 'next': cmdNext(graph); break
-    case 'status': case undefined: cmdStatus(graph); break
-    case 'set': {
-      const notesFlag = args.indexOf('--notes')
-      const notes = notesFlag === -1 ? null : args.slice(notesFlag + 1).join(' ')
-      cmdSet(graph, args[0], args[1], notes)
+    case 'next': cmdNext(graph, args.includes('--all')); break
+    case 'brief': {
+      const task = graph.byId.get(args[0])
+      if (!task) throw new Error(`no such task: ${args[0]}`)
+      console.log(brief(task, `TASK ${task.id}`))
       break
     }
+    case 'status': case undefined: cmdStatus(graph); break
+    case 'set': cmdSet(graph, args[0], args[1], parseFlags(args.slice(2))); break
     case 'mermaid': cmdMermaid(graph); break
     default:
-      console.error(`unknown command '${cmd}'. try: validate | next | status | set | mermaid`)
+      console.error(`unknown command '${cmd}'. try: validate | next | brief | status | set | mermaid`)
       process.exit(2)
   }
 } catch (err) {

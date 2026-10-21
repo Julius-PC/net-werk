@@ -28,18 +28,20 @@
       "type": "string",
       "minLength": 2,
       "maxLength": 24,
-      "description": "Coarse grouping shown in `status` (scaffold, content, design, deploy, \u2026 \u2014 any names). Ordering comes from depends_on, not from phase."
+      "description": "Coarse grouping shown in `status` (scaffold, content, design, deploy, … — any names). Ordering comes from depends_on, not from phase."
     },
     "status": {
       "type": "string",
       "enum": [
         "todo",
         "doing",
+        "review",
+        "approve",
         "done",
         "blocked",
         "dropped"
       ],
-      "description": "doing is a lock: at most one task may be 'doing' at a time. dropped = superseded by a change of direction: terminal, but NOT done \u2014 nothing may depend on a dropped task, and notes must say what replaced it."
+      "description": "doing is a lock. Without claimed_by, at most one task may be 'doing' (the single loop). The workflow runner may hold several, each with claimed_by naming its slot. review = built on its branch, being checked. approve = passed its checks, waiting for a person to merge it. dropped = superseded by a change of direction: terminal, but NOT done — nothing may depend on a dropped task, and notes must say what replaced it."
     },
     "owner": {
       "type": "string",
@@ -93,6 +95,25 @@
     "notes": {
       "type": "string",
       "description": "Discoveries from the attempt: why it was harder than expected, what the next task needs to know."
+    },
+    "claimed_by": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "Set by the workflow runner: which slot holds this task (for example 'w2'). Lets several tasks be 'doing' at once."
+    },
+    "branch": {
+      "type": "string",
+      "description": "Set by the workflow runner: the git branch this task is being built on (wf/<id>)."
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20,
+      "description": "Set by the workflow runner: how many builds of this task have been tried."
+    },
+    "sensitive": {
+      "type": "string",
+      "description": "Set by the workflow runner from the security review: why a person should approve this task before it is merged."
     }
   }
 }
