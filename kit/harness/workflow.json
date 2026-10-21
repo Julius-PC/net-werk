@@ -1,0 +1,47 @@
+{
+  "name": "build-and-review",
+  "title": "Build and review one task",
+  "status": "running",
+  "trigger": {"kind": "called", "when": "▶ in net-werk, mode workflow, or: node harness/bin/workflow.mjs"},
+  "goal": "Take every ready task, research it, write its tests, build it, check it twice, and merge it unless a person should look first.",
+  "settings": {
+    "parallel": "auto",
+    "max_parallel": 4,
+    "attempts": 2,
+    "merge": "auto-unless-sensitive",
+    "security": "every-task",
+    "max_tasks_per_run": 12,
+    "max_cost_usd_per_agent": 4,
+    "max_cost_usd_per_run": 40
+  },
+  "steps": [
+    {"id": "start", "kind": "start", "label": "A task is ready", "note": "Every dependency is done and the task is owned by an agent. Each ready task gets its own copy of this workflow, in its own git worktree and branch, up to max_parallel at once."},
+    {"id": "research", "kind": "agent", "agent": "researcher", "model": "claude-sonnet-5-5", "label": "Research the task", "output": "a research note: the recommended way (API, library, framework) with sources", "on_fail": "the builder starts without a note"},
+    {"id": "tests", "kind": "agent", "agent": "test-writer", "model": "claude-sonnet-5-5", "label": "Write the tests", "output": "failing tests, one per acceptance line, committed on the task branch", "on_fail": "the builder writes the tests"},
+    {"id": "build", "kind": "agent", "agent": "builder", "model": "claude-sonnet-5-5", "label": "Build the task", "output": "commits on the task branch that make the tests and gates pass", "on_fail": "BLOCKED: the task is set blocked with the builder's reason"},
+    {"id": "checks", "kind": "script", "label": "Run the gates", "run": "node harness/bin/verify.mjs (and the task's verify: command)", "output": "pass or fail", "on_fail": "back to a new builder, with the failing output in notes"},
+    {"id": "review", "kind": "agent", "agent": "reviewer", "model": "claude-opus-5-5", "label": "Review against acceptance", "output": "verdict pass or fail, with findings", "on_fail": "findings go into notes; a new builder retries, up to attempts, then blocked"},
+    {"id": "security", "kind": "agent", "agent": "security-reviewer", "model": "claude-opus-5-5", "label": "Security review", "output": "verdict, and whether the task is sensitive", "on_fail": "findings go into notes; a new builder retries"},
+    {"id": "sensitive", "kind": "decision", "label": "Sensitive, or the merge conflicts?", "run": "security reviewer's 'sensitive', or git merge --no-commit fails"},
+    {"id": "approve", "kind": "approval", "label": "You approve", "output": "the task waits in approve with its reason, branch and verdicts", "note": "Approve merges it; Send back returns it to a builder with your note."},
+    {"id": "merge", "kind": "script", "label": "Merge and mark done", "run": "git merge --no-ff wf/<task>, task set done in the same commit", "output": "task(<id>) commit on the base branch"},
+    {"id": "end", "kind": "end", "label": "Task done"}
+  ],
+  "edges": [
+    {"from": "start", "to": "research"},
+    {"from": "research", "to": "tests"},
+    {"from": "tests", "to": "build"},
+    {"from": "build", "to": "checks"},
+    {"from": "checks", "to": "review", "when": "pass"},
+    {"from": "checks", "to": "build", "when": "fail", "back": true},
+    {"from": "review", "to": "security", "when": "pass"},
+    {"from": "review", "to": "build", "when": "fail", "back": true},
+    {"from": "security", "to": "sensitive", "when": "pass"},
+    {"from": "security", "to": "build", "when": "fail", "back": true},
+    {"from": "sensitive", "to": "merge", "when": "no"},
+    {"from": "sensitive", "to": "approve", "when": "yes"},
+    {"from": "approve", "to": "merge", "when": "approved"},
+    {"from": "approve", "to": "build", "when": "sent back", "back": true},
+    {"from": "merge", "to": "end"}
+  ]
+}
