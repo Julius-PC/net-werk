@@ -15,6 +15,8 @@
 //   net-werk stop [path]
 //   net-werk done <path> <task>   mark one of your (owner: human) tasks done, and commit it
 //   net-werk unblock <path> <task> [--note "what you provided"]
+//   net-werk approve <path> <task>   merge a task the workflow left waiting for you
+//   net-werk send-back <path> <task> [--note "what to change"]
 //   net-werk add <path> | remove <path> | list
 //   net-werk install              run at login via launchd (uninstall | status)
 
@@ -26,7 +28,7 @@ import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isHarness, snapshot, signature, loopProcesses, real } from '../lib/project.mjs'
 import { writeDemo, seedHistory } from '../lib/demo.mjs'
-import { controls, startLoop, stopLoop, markTask } from '../lib/control.mjs'
+import { controls, startLoop, stopLoop, markTask, decideTask } from '../lib/control.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PUBLIC = join(HERE, '..', 'public')
@@ -108,6 +110,18 @@ function serve(port, readOnly) {
       try {
         const result = act[2] === 'start' ? await startLoop(root, await body(req), CONFIG_DIR) : await stopLoop(root)
         return json(res, 200, result)
+      } catch (err) {
+        return json(res, err.status ?? 500, { error: err.message })
+      }
+    }
+    const decide = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/(approve|send-back)$/)
+    if (decide) {
+      if (req.method !== 'POST' || !writeOk(req)) return json(res, 403, { error: 'forbidden' })
+      if (readOnly) return json(res, 403, { error: 'this server was started with --read-only' })
+      const root = bySlug(decodeURIComponent(decide[1]))
+      if (!root) return json(res, 404, { error: 'no such project' })
+      try {
+        return json(res, 200, decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
       } catch (err) {
         return json(res, err.status ?? 500, { error: err.message })
       }
@@ -438,6 +452,26 @@ async function taskCommand(root, id, to, note, port) {
   if (out.warning) console.log(`  ! ${out.warning}`)
 }
 
+async function decideCommand(root, id, decision, note, port) {
+  if (!id) {
+    console.error(`usage: net-werk ${decision} <path> <task-id>${decision === 'send-back' ? ' [--note "what to change"]' : ''}`)
+    process.exit(2)
+  }
+  register(root)
+  await ensureServer(port)
+  const res = await fetch(`${base(port)}/api/projects/${encodeURIComponent(slugOf(root))}/tasks/${encodeURIComponent(id)}/${decision}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
+    body: JSON.stringify({ note }),
+  })
+  const out = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    console.error(`✗ ${out.error ?? `HTTP ${res.status}`}`)
+    process.exit(1)
+  }
+  console.log(out.said || `${decision === 'approve' ? '✓' : '↺'} ${id}`)
+}
+
 // A plain-text read of a project, for terminals and for agents: what's done, what's in doing,
 // whether a loop is running, why it last stopped, and what's waiting on a human.
 function info(root) {
@@ -528,6 +562,12 @@ switch (cmd) {
   case 'unblock':
     taskCommand(rootArg(), positional[1], 'todo', flag('note', ''), PORT)
     break
+  case 'approve':
+    decideCommand(rootArg(), positional[1], 'approve', null, PORT)
+    break
+  case 'send-back':
+    decideCommand(rootArg(), positional[1], 'send-back', flag('note', ''), PORT)
+    break
   case 'install':
     launchdInstall(PORT, args.includes('--read-only'))
     break
@@ -538,6 +578,6 @@ switch (cmd) {
     launchdStatus(PORT)
     break
   default:
-    console.error(`unknown command '${cmd}'. try: serve | open | demo | init | info | start | stop | done | unblock | add | remove | list | install | uninstall | status`)
+    console.error(`unknown command '${cmd}'. try: serve | open | demo | init | info | start | stop | done | unblock | approve | send-back | add | remove | list | install | uninstall | status`)
     process.exit(2)
 }
