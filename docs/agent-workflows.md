@@ -579,6 +579,26 @@ For a sense of size (not a plan to start yet):
 - `lib/demo.mjs`: a simulated workflow run so `net-werk demo` shows the tab without calling a
   model.
 
+### Shown inside Keng
+
+JC's own control app, Keng (`127.0.0.1:8787`, private), is becoming the one place he opens:
+Overview, Brain, Workflows, **Builds**, Finance and dashboards. net-werk appears there as the
+Builds section. The code stays separate: net-werk remains its own public repo and its own
+process, and Keng only displays it and reads from it.
+
+- **The Builds section frames net-werk's own page.** Its buttons keep talking to net-werk's own
+  server, so the existing `X-Net-Werk` header and same-origin checks still apply unchanged.
+- **Keng's Overview reads net-werk's existing JSON** (`GET /api/projects` and
+  `GET /api/projects/<slug>`) from Keng's server, and lists anything waiting on JC (tasks to
+  approve, his own tasks, blocked tasks) next to Keng's own items, each linking to that project
+  in the Builds section. If net-werk is not running, the Overview says so instead of showing
+  nothing.
+- **One change in net-werk:** today it sends no framing header, so any web page could frame it
+  and lead a click onto ▶ or Approve. It should send
+  `Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:8787 http://localhost:8787`,
+  with the allowed origins configurable (for example `NET_WERK_FRAME_ANCESTORS`) so a public
+  user who frames nothing can leave it at `'self'`.
+
 ## Decisions needed before building
 
 1. **How many builders at once?** Recommendation: **2** to start, at most 3. The limit is how
