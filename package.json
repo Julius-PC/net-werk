@@ -1,14 +1,15 @@
 {
   "name": "net-werk",
   "version": "0.4.0",
-  "description": "A net that werks: plan a project as a graph of verifiable tasks, let a Claude Code loop build it, and watch it live — why it stopped, start and stop it. Ships a harness kit and a skill.",
+  "description": "A net that werks: plan a project as a graph of verifiable tasks, let a Claude Code loop build it, and watch it live \u2014 why it stopped, start and stop it. Ships a harness kit and a skill.",
   "type": "module",
   "bin": {
     "net-werk": "bin/net-werk.mjs"
   },
   "scripts": {
     "start": "node bin/net-werk.mjs serve",
-    "demo": "node bin/net-werk.mjs demo"
+    "demo": "node bin/net-werk.mjs demo",
+    "test": "node --test"
   },
   "files": [
     "bin",
