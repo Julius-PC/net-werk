@@ -166,6 +166,8 @@ async function main() {
     const readOnly = /reviewer$/.test(step.agent)
     const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits']
     if (step.model) args.push('--model', step.model)
+    // Each agent session stops itself at the per-agent limit; the run's limit only stops new tasks.
+    if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
     if (readOnly) args.push('--disallowedTools', 'Write,Edit,MultiEdit,NotebookEdit')
 
     const out = createWriteStream(logPath, { flags: 'a' })
