@@ -6,6 +6,7 @@
 // (From the net-werk kit: https://github.com/Julius-PC/net-werk)
 //
 //   node harness/bin/workflow.mjs [max-tasks]     start a run; stops on its own
+//   node harness/bin/workflow.mjs all             no task count: runs until nothing is left for an agent
 //
 // It is plain code, not an agent: it picks tasks, makes worktrees, starts each agent with
 // `claude -p`, moves task statuses, writes events, merges, and decides when to stop. Agents
@@ -126,6 +127,9 @@ async function main() {
   const settings = { ...workflow.settings }
   const maxArg = Number(process.argv[2])
   if (maxArg > 0) settings.max_tasks_per_run = maxArg
+  const untilDone = process.argv[2] === 'all'
+  if (untilDone) settings.max_tasks_per_run = Infinity
+  const shownMax = untilDone ? 'all' : settings.max_tasks_per_run
   const simulate = !!workflow.simulate || process.argv.includes('--simulate')
 
   const runId = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
@@ -141,7 +145,7 @@ async function main() {
 
   raw('')
   raw(`════ ${new Date().toISOString().slice(0, 19).replace('T', ' ')} ════`)
-  raw(`── loop: mode=workflow max=${settings.max_tasks_per_run} ──`)
+  raw(`── loop: mode=workflow max=${shownMax} ──`)
   if (!simulate && !(await run('sh', ['-c', 'command -v claude'])).ok) { raw('claude CLI not found — stopping.'); process.exit(2) }
   if ((await graph('validate')).code !== 0) { raw('graph is unhappy (exit 1) — stopping so it can be fixed by hand.'); process.exit(1) }
   // Tasks an earlier run was holding when it was stopped go back to the queue. Their branch and
@@ -160,7 +164,7 @@ async function main() {
     return null
   }
   for (const id of left) await graph('set', id, 'todo', '--notes', 'An earlier workflow run stopped while working on this task; picked up again.')
-  emit('run-start', { workflow: workflow.name, settings, base, simulate, resumed: left })
+  emit('run-start', { workflow: workflow.name, settings: { ...settings, max_tasks_per_run: shownMax }, base, simulate, resumed: left })
   if (left.length) say(`» picked up again after an earlier run stopped: ${left.join(', ')}`)
   say(`» workflow ${workflow.name}: up to ${settings.parallel === 'auto' ? settings.max_parallel : settings.parallel} tasks at once, base branch ${base}${simulate ? ' (simulated agents)' : ''}`)
 
@@ -445,7 +449,7 @@ async function main() {
       while (slots.has(`w${slot}`)) slot += 1
       slots.add(`w${slot}`)
       raw('')
-      raw(`── iteration ${started}/${settings.max_tasks_per_run}: ${id} (slot w${slot}) ──`)
+      raw(`── iteration ${started}/${shownMax}: ${id} (slot w${slot}) ──`)
       active.set(id, runTask(id, `w${slot}`)
         .catch(async (err) => {
           // A crash in the runner itself: the task goes back to the queue with the error in its
