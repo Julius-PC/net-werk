@@ -1202,7 +1202,7 @@ function renderControls(d) {
   if (pending === 'start') label.innerHTML = '<b>Starting…</b>'
   else if (pending === 'stop') label.innerHTML = '<b>Stopping…</b> signalling the loop and its agent'
   else if (on && replanning(d)) label.innerHTML = `<i></i><b>Re-planning</b> · before iteration ${iter}${max ? ` of ${max}` : ''} · ${ago(r.since)}`
-  else if (on && r.run?.mode === 'workflow') label.innerHTML = `<i></i><b>In progress</b> · workflow · ${liveInstances(d).length} working · ${iter}${max ? ` of ${max}` : ''} tasks started · ${ago(r.since)}`
+  else if (on && r.run?.mode === 'workflow') label.innerHTML = `<i></i><b>In progress</b> · workflow · ${liveInstances(d).length} working · ${iter}${max ? ` of ${max}` : ''} tasks started${r.run?.until_done ? ' · until nothing is left' : ''} · ${ago(r.since)}`
   else if (on) label.innerHTML = `<i></i><b>In progress</b> · ${r.run?.mode ?? 'loop'} · iteration ${iter}${max ? ` of ${max}` : ''} · ${ago(r.since)}`
   else if (r.stop) label.innerHTML = `<b>Stopped</b> · ${esc(stopShort(r.stop))} · ${ago(r.stop.at)} ago`
   else label.innerHTML = c.script ? '<b>Not running</b> · press play to start the loop' : '<b>Not running</b>'
@@ -1243,6 +1243,7 @@ $('runBtn').addEventListener('click', () => {
     if (!modes.includes(mode)) mode = modes[0]
     $('modes').innerHTML = modes.map((m) => `<button type="button" data-mode="${esc(m)}" aria-pressed="${m === mode}">${esc(m)}</button>`).join('')
     $('iters').value = store.get('loop.iterations') ?? 10
+    $('untilDone').checked = store.get('loop.untilDone') === '1'
     updateCmd()
     openPop('startPop', $('startGo'))
   }
@@ -1253,15 +1254,20 @@ function iterations() {
   return Math.min(200, Math.max(1, Number.isFinite(n) ? n : 10))
 }
 // The workflow runner takes a number of tasks, not iterations, and the words say so.
+const untilDone = () => $('untilDone').checked
 const updateCmd = () => {
   const w = mode === 'workflow'
-  $('cmd').textContent = w ? `node harness/bin/workflow.mjs ${iterations()}` : `./harness/bin/loop.sh ${mode} ${iterations()}`
+  const all = untilDone()
+  $('iters').closest('.stepper').classList.toggle('off', all)
+  $('cmd').textContent = w ? `node harness/bin/workflow.mjs ${all ? 'all' : iterations()}` : `./harness/bin/loop.sh ${mode} ${all ? 200 : iterations()}`
   $('itersLabel').textContent = w ? 'Tasks to start' : 'Iterations'
   $('startText').innerHTML = w
     ? 'Every ready task goes through the workflow at once (up to the limit), each in its own branch: research, tests, build, gates, review, security review. Passing tasks merge themselves unless one needs you.'
     : 'Each iteration is one fresh <code>claude -p</code> that does one task, verifies it and commits.'
-  $('startFine').textContent = w
-    ? 'It stops by itself when nothing is ready for an agent, at the spend limit, or on a usage limit.'
+  $('startFine').textContent = all
+    ? w ? 'No task count: it keeps taking ready tasks until nothing is left for an agent. It also stops at the spend estimate in harness/workflow.json or when Claude reports a usage limit. What is left after that is yours: tasks to approve, your own tasks, blocked tasks.'
+      : 'Up to 200 iterations, the most the loop takes. It stops sooner when only your tasks are left, or after two iterations without a commit.'
+    : w ? 'It stops by itself when nothing is ready for an agent, at the spend limit, or on a usage limit.'
     : 'It can stop sooner by itself: when only your tasks are left, or after two iterations without a commit.'
 }
 $('modes').addEventListener('click', (e) => {
@@ -1272,6 +1278,7 @@ $('modes').addEventListener('click', (e) => {
   updateCmd()
 })
 $('iters').addEventListener('input', updateCmd)
+$('untilDone').addEventListener('change', updateCmd)
 $('itersDown').addEventListener('click', () => { $('iters').value = Math.max(1, iterations() - 1); updateCmd() })
 $('itersUp').addEventListener('click', () => { $('iters').value = Math.min(200, iterations() + 1); updateCmd() })
 document.querySelectorAll('.stepper .quick button').forEach((b) => b.addEventListener('click', () => { $('iters').value = b.dataset.n; updateCmd() }))
@@ -1296,7 +1303,7 @@ async function loopAction(action, payload) {
     })
     const out = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(out.error ?? `HTTP ${res.status}`)
-    toast(action === 'start' ? `▶ Loop started · ${payload.mode} × ${payload.iterations}` : '■ Loop stopped')
+    toast(action === 'start' ? `▶ Loop started · ${payload.mode} × ${payload.iterations === 'all' ? 'until nothing is left' : payload.iterations}` : '■ Loop stopped')
   } catch (err) {
     pending = null
     clearTimeout(pendingTimer)
@@ -1309,7 +1316,8 @@ $('startGo').addEventListener('click', () => {
   const n = iterations()
   store.set('loop.mode', mode)
   store.set('loop.iterations', String(n))
-  loopAction('start', { mode, iterations: n })
+  store.set('loop.untilDone', untilDone() ? '1' : '0')
+  loopAction('start', { mode, iterations: untilDone() ? 'all' : n })
 })
 $('stopGo').addEventListener('click', () => loopAction('stop'))
 

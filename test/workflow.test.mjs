@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit } from '../kit/harness/bin/workflow.mjs'
-import { instancesFrom, loadWorkflow } from '../lib/project.mjs'
+import { instancesFrom, loadWorkflow, parseLastRun } from '../lib/project.mjs'
 import { controls } from '../lib/control.mjs'
 
 const KIT = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit')
@@ -215,4 +215,26 @@ test('the play button offers workflow mode only when the project has one', () =>
   const p = project()
   assert.ok(controls(p.root).modes.includes('workflow'))
   assert.ok(controls(p.root).modes.indexOf('build') < controls(p.root).modes.indexOf('workflow'))
+})
+
+test('"all" runs until nothing is left for an agent, with no task count', () => {
+  const p = project({ simulate: {} })
+  const w = JSON.parse(readFileSync(join(p.root, 'harness', 'workflow.json'), 'utf8'))
+  w.settings.max_tasks_per_run = 1 // 'all' must ignore this
+  writeFileSync(join(p.root, 'harness', 'workflow.json'), JSON.stringify(w))
+  p.sh('git', ['commit', '-qam', 'one task per run'])
+  const run = spawnSync('node', ['harness/bin/workflow.mjs', 'all'], { cwd: p.root, encoding: 'utf8', timeout: 60000 })
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stdout, /── loop: mode=workflow max=all ──/)
+  assert.match(run.stdout, /nothing left for the agent — stopping\./, 'it stops because nothing is left, not at a count')
+  for (const id of ['alpha', 'beta', 'gamma', 'delta']) assert.equal(p.status(id), 'done', id)
+  assert.equal(p.status('key'), 'todo', 'your task is what is left')
+})
+
+test('net-werk reads a run started with "all"', () => {
+  const r = parseLastRun('\n════ 2026-10-21 20:00:00 ════\n── loop: mode=workflow max=all ──\n\n── iteration 3/all: delta (slot w1) ──\n20:01:00  » delta: merged\n', new Date().toISOString())
+  assert.equal(r.mode, 'workflow')
+  assert.equal(r.max, null)
+  assert.equal(r.until_done, true)
+  assert.equal(r.iteration, 3)
 })
