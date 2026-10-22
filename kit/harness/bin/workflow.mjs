@@ -22,7 +22,7 @@
 // the run's spend limit is reached, or Claude reports a usage limit. Tasks already running
 // finish first. Nothing is pushed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
@@ -44,6 +44,25 @@ export function nextEdge(workflow, stepId, outcome) {
 export function stepApplies(step, phase) {
   if (!Array.isArray(step.phases)) return true
   return step.phases.includes(phase)
+}
+
+// Where a task picked up after a stopped run starts again. `ends` are the task's step-end events
+// from the earlier run, in order. Agent steps that finished there (the researcher, designer, test
+// writer and builder) are not run again, because their notes and commits are kept; the walk
+// stops at the first step that did not finish, at any script or decision, and always at a
+// reviewer, so the work is checked again by a fresh session. Returns the step ids skipped and the
+// step to start at.
+export function resumePoint(workflow, ends) {
+  const last = new Map()
+  for (const e of ends) last.set(e.step, e.result)
+  const skipped = []
+  let step = workflow.steps.find((s) => s.kind === 'start')
+  if (step) step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'done')?.to)
+  while (step && step.kind === 'agent' && !/reviewer$/.test(step.agent) && ['done', 'skipped'].includes(last.get(step.id))) {
+    skipped.push(step.id)
+    step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'done')?.to)
+  }
+  return { skipped, from: skipped.length ? step?.id ?? null : null }
 }
 
 // Which ready tasks to start now. `parallel: "auto"` means as many as are ready, capped by
@@ -128,6 +147,18 @@ async function main() {
   // Tasks an earlier run was holding when it was stopped go back to the queue. Their branch and
   // worktree are kept, so the next builder continues from what was already committed there.
   const left = JSON.parse((await graph('next', '--all')).stdout || '{}').claimed ?? []
+  // The newest earlier run that recorded steps for a task, and that task's step-end events in it.
+  const earlierRun = (id) => {
+    const runsDir = join(ROOT, 'harness', 'runs')
+    for (const r of readdirSync(runsDir).filter((d) => d !== runId).sort().reverse()) {
+      const f = join(runsDir, r, 'events.jsonl')
+      if (!existsSync(f)) continue
+      const ends = readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return {} } })
+        .filter((e) => e.task === id && e.event === 'step-end')
+      if (ends.length) return { run: r, ends }
+    }
+    return null
+  }
   for (const id of left) await graph('set', id, 'todo', '--notes', 'An earlier workflow run stopped while working on this task; picked up again.')
   emit('run-start', { workflow: workflow.name, settings, base, simulate, resumed: left })
   if (left.length) say(`» picked up again after an earlier run stopped: ${left.join(', ')}`)
@@ -275,6 +306,21 @@ async function main() {
 
     let step = workflow.steps.find((s) => s.kind === 'start')
     let sensitive = null
+    // Picked up after a stopped run: carry on from where that run got to, with its notes.
+    const before = left.includes(id) ? earlierRun(id) : null
+    if (before) {
+      const { skipped, from } = resumePoint(workflow, before.ends)
+      const built = Number((await run('git', ['rev-list', '--count', `${base}..HEAD`], { cwd: wt })).stdout.trim()) || 0
+      if (from && (built || !skipped.includes('build'))) {
+        for (const name of [`${id}-research.md`, `${id}-design.md`]) {
+          const src = join(ROOT, 'harness', 'runs', before.run, 'notes', name)
+          if (existsSync(src)) copyFileSync(src, join(notes, name))
+        }
+        for (const sid of skipped) emit('step-end', { task: id, step: sid, result: before.ends.findLast((e) => e.step === sid).result, note: `done in run ${before.run}` })
+        say(`» ${id}: carries on at ${from}; ${skipped.join(', ')} finished in run ${before.run}`)
+        step = workflow.steps.find((s) => s.id === from)
+      }
+    }
     while (step) {
       let outcome = 'done'
       let note = null

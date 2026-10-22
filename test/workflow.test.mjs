@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit, stepApplies } from '../kit/harness/bin/workflow.mjs'
+import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit, stepApplies, resumePoint } from '../kit/harness/bin/workflow.mjs'
 import { instancesFrom, loadWorkflow } from '../lib/project.mjs'
 import { controls } from '../lib/control.mjs'
 
@@ -41,6 +41,16 @@ test('a step with phases runs only for tasks in those phases; the designer runs 
   const designer = readFileSync(join(KIT, 'claude', 'agents', 'designer.md'), 'utf8')
   assert.match(designer, /never changes code/i)
   assert.match(designer, /<task>-design\.md/)
+})
+
+test('a task picked up after a stopped run carries on after its finished agent steps, never past a review', () => {
+  const end = (step, result) => ({ event: 'step-end', task: 'a', step, result })
+  assert.deepEqual(resumePoint(WORKFLOW, [end('research', 'done'), end('design', 'done'), end('tests', 'done'), end('build', 'done'), end('checks', 'pass')]),
+    { skipped: ['research', 'design', 'tests', 'build'], from: 'checks' })
+  assert.deepEqual(resumePoint(WORKFLOW, [end('research', 'done'), end('design', 'skipped')]), { skipped: ['research', 'design'], from: 'tests' })
+  assert.deepEqual(resumePoint(WORKFLOW, [end('research', 'failed')]), { skipped: [], from: null }, 'nothing finished: start over')
+  const failedReview = [end('research', 'done'), end('design', 'done'), end('tests', 'done'), end('build', 'done'), end('checks', 'pass'), end('review', 'fail'), end('build', 'done')]
+  assert.equal(resumePoint(WORKFLOW, failedReview).from, 'checks', 'a rebuilt task is checked and reviewed again')
 })
 
 test('parallel "auto" starts every ready task up to max_parallel', () => {
@@ -301,4 +311,34 @@ test('a real run through a stand-in claude: logs, budget, design notes, merges',
   assert.match(readFileSync(join(runDir, 'agents', 'gamma-build-1.log'), 'utf8'), /echo working/, 'the agent log shows its tool calls')
   assert.ok(!logs.some((f) => f.startsWith('alpha-design')), 'no designer session for a task outside its phases')
   assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
+})
+
+test('after a stopped run, a built task resumes at its gates with its design note, not from the start', () => {
+  const p = project({ simulate: {} })
+  // An earlier run designed, tested and built alpha on wf/alpha, then stopped during its review.
+  p.sh('git', ['branch', 'wf/alpha'])
+  p.sh('git', ['worktree', 'add', '-q', join(p.root, 'harness', '.worktrees', 'alpha'), 'wf/alpha'])
+  const wt = join(p.root, 'harness', '.worktrees', 'alpha')
+  writeFileSync(join(wt, 'built.txt'), 'built\n')
+  execFileSync('git', ['add', 'built.txt'], { cwd: wt })
+  execFileSync('git', ['commit', '-qm', 'build(alpha): earlier run'], { cwd: wt })
+  const old = join(p.root, 'harness', 'runs', '20000101-000000')
+  mkdirSync(join(old, 'notes'), { recursive: true })
+  writeFileSync(join(old, 'notes', 'alpha-design.md'), 'the earlier design')
+  const ev = (step, result) => JSON.stringify({ t: '2000-01-01T00:00:00Z', event: 'step-end', run: '20000101-000000', task: 'alpha', step, result })
+  writeFileSync(join(old, 'events.jsonl'), [ev('research', 'done'), ev('design', 'done'), ev('tests', 'done'), ev('build', 'done'), ev('checks', 'pass')].join('\n') + '\n')
+  assert.equal(p.graph('set', 'alpha', 'doing', '--claim', 'w1', '--branch', 'wf/alpha').status, 0)
+  p.sh('git', ['commit', '-qam', 'alpha was in doing when the run stopped'])
+
+  const run = spawnSync('node', ['harness/bin/workflow.mjs', '1'], { cwd: p.root, encoding: 'utf8', timeout: 60000 })
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stdout, /alpha: carries on at checks/)
+  assert.equal(p.status('alpha'), 'done')
+  const runDir = readdirSync(join(p.root, 'harness', 'runs')).filter((d) => d !== '20000101-000000')[0]
+  const events = readFileSync(join(p.root, 'harness', 'runs', runDir, 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  const started = events.filter((e) => e.task === 'alpha' && e.event === 'step-start').map((e) => e.step)
+  assert.deepEqual(started.filter((s) => ['research', 'design', 'tests', 'build'].includes(s)), [], 'no finished agent step ran again')
+  assert.ok(started.includes('review') && started.includes('security'), 'it was reviewed again')
+  assert.equal(readFileSync(join(p.root, 'harness', 'runs', runDir, 'notes', 'alpha-design.md'), 'utf8'), 'the earlier design')
+  assert.match(p.sh('git', ['log', '--format=%s']), /task\(alpha\)/)
 })
