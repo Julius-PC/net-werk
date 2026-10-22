@@ -11,7 +11,7 @@
 //   net-werk info [path]          plain-text state: progress, doing, loop, why it stopped
 //   net-werk demo                 open a seeded demo project you can run and poke at safely
 //   net-werk init [path]          copy the harness kit (engine, loop, gates, prompts) into a project
-//   net-werk start [path] [--mode build] [--iterations 10]
+//   net-werk start [path] [--mode build] [--iterations 10 | all]
 //   net-werk stop [path]
 //   net-werk done <path> <task>   mark one of your (owner: human) tasks done, and commit it
 //   net-werk unblock <path> <task> [--note "what you provided"]
@@ -551,7 +551,7 @@ switch (cmd) {
     info(rootArg())
     break
   case 'start':
-    loopCommand('start', rootArg(), PORT, { mode: flag('mode', 'build'), iterations: Number(flag('iterations', 10)) })
+    loopCommand('start', rootArg(), PORT, { mode: flag('mode', 'build'), iterations: flag('iterations', '10') === 'all' ? 'all' : Number(flag('iterations', 10)) })
     break
   case 'stop':
     loopCommand('stop', rootArg(), PORT)
