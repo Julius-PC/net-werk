@@ -612,11 +612,12 @@ useful to every user.
   the other dashboard's server. It gives each project's state, why its loop stopped, and the
   tasks waiting on a person (to approve, the person's own tasks, blocked tasks). If net-werk is
   not running, the request fails, and the dashboard should say so rather than show nothing.
-- **One change in net-werk:** today it sends no framing header, so any web page could frame it
-  and lead a click onto ▶ or Approve. It should send
-  `Content-Security-Policy: frame-ancestors 'self'` by default, plus any origins listed in a
-  setting (for example `NET_WERK_FRAME_ANCESTORS="http://127.0.0.1:8787"`). A user who frames
-  nothing changes nothing.
+- **One change in net-werk (done):** it used to send no framing header, so any web page could
+  frame it and lead a click onto ▶ or Approve. Every response now sends
+  `Content-Security-Policy: frame-ancestors 'self'`, plus any origins listed in
+  `NET_WERK_FRAME_ANCESTORS` (for example `"http://127.0.0.1:8787 http://localhost:8787"`;
+  entries that are not `scheme://host[:port]` are ignored with a warning on start). A user who
+  frames nothing changes nothing. See `lib/frame.mjs` and `test/frame.test.mjs`.
 
 ## Decisions needed before building
 

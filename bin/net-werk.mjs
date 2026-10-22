@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url'
 import { isHarness, snapshot, signature, loopProcesses, real } from '../lib/project.mjs'
 import { writeDemo, seedHistory } from '../lib/demo.mjs'
 import { controls, startLoop, stopLoop, markTask, decideTask } from '../lib/control.mjs'
+import { frameAncestors } from '../lib/frame.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PUBLIC = join(HERE, '..', 'public')
@@ -41,6 +42,8 @@ const CONFIG_DIR = process.env.NET_WERK_CONFIG ?? process.env.NET_WORK_CONFIG ??
 const REGISTRY = join(CONFIG_DIR, 'projects.json')
 // Folders whose immediate subfolders are checked for harness/graph/. NET_WERK_DISCOVER takes a
 // PATH-style list; the default is ~/code.
+// Origins besides net-werk's own that may frame its page (see lib/frame.mjs).
+const FRAME = frameAncestors(process.env.NET_WERK_FRAME_ANCESTORS)
 const DISCOVER = (process.env.NET_WERK_DISCOVER ?? process.env.NET_WORK_DISCOVER ?? process.env.HARNESS_VIZ_DISCOVER ?? join(homedir(), 'code')).split(':').filter(Boolean)
 
 /* ---------- registry ------------------------------------------------------- */
@@ -96,7 +99,10 @@ function projectSummary(root) {
 }
 
 function serve(port, readOnly) {
+  for (const entry of FRAME.ignored) console.error(`NET_WERK_FRAME_ANCESTORS: ignoring "${entry}" (want scheme://host[:port])`)
   const server = createServer(async (req, res) => {
+    // Every response, errors included: only net-werk and the listed origins may frame it.
+    res.setHeader('content-security-policy', FRAME.policy)
     if (!hostOk(req, port)) return json(res, 421, { error: 'wrong host' })
     const url = new URL(req.url, 'http://localhost')
     const path = url.pathname
@@ -246,7 +252,8 @@ function launchdInstall(port, readOnly) {
   <key>StandardOutPath</key><string>${LOG}</string>
   <key>StandardErrorPath</key><string>${LOG}</string>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string></dict>
+  <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>${FRAME.allowed.length ? `
+    <key>NET_WERK_FRAME_ANCESTORS</key><string>${FRAME.allowed.join(' ')}</string>` : ''}</dict>
 </dict>
 </plist>
 `

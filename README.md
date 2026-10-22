@@ -289,6 +289,9 @@ The page shows private plans and can start processes, so:
   file; only human-owned tasks can be marked done, only blocked ones unblocked. Nothing else in a
   project is ever written, and nothing is written at all until you press a button.
 - `serve --read-only` turns the controls off entirely.
+- Every response sends `Content-Security-Policy: frame-ancestors 'self'`, so no other web page
+  can show the dashboard in a hidden frame and lead a click onto ▶ or Approve. To show net-werk
+  inside your own local dashboard, list that dashboard's origin in `NET_WERK_FRAME_ANCESTORS`.
 
 A loop started from the page keeps running if the server stops. Whatever `loop.sh` grants the
 agent (for example `--permission-mode acceptEdits`) is the real trust decision; net-werk just
@@ -302,6 +305,7 @@ presses the button.
 | `--read-only` | no start/stop controls |
 | `NET_WERK_DISCOVER` | folders to scan for projects (default `~/code`) |
 | `NET_WERK_CONFIG` | where the registry lives (default `~/.config/net-werk`) |
+| `NET_WERK_FRAME_ANCESTORS` | other origins allowed to frame the page, e.g. `"http://127.0.0.1:8787 http://localhost:8787"` (default none: only net-werk itself). Each entry must be `scheme://host[:port]`; anything else is ignored with a warning on start |
 
 net-werk used to be called harness-viz (and briefly net-work): `bin/harness-viz.mjs`,
 `~/.config/harness-viz` and the `HARNESS_VIZ_*` / `NET_WORK_*` variables still work.
@@ -315,7 +319,8 @@ net-werk uninstall
 ```
 
 `install` writes `~/Library/LaunchAgents/dev.net-werk.plist` (RunAtLoad, KeepAlive) and logs to
-`~/Library/Logs/net-werk.log`.
+`~/Library/Logs/net-werk.log`. A `NET_WERK_FRAME_ANCESTORS` set when you run `install` is kept
+in the plist.
 
 ## Credits
 
