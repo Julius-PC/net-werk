@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, cpSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, cpSync, mkdirSync, writeFileSync, readFileSync, chmodSync, readdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -236,4 +236,62 @@ test('the play button offers workflow mode only when the project has one', () =>
   const p = project()
   assert.ok(controls(p.root).modes.includes('workflow'))
   assert.ok(controls(p.root).modes.indexOf('build') < controls(p.root).modes.indexOf('workflow'))
+})
+
+/* ---------- the real agent path, with a stand-in for the claude CLI ---------------- */
+
+// A fake `claude` on PATH: it reads the prompt the runner gives it, does the agent's part (a
+// note, a commit, a verdict) and prints stream-json like the real CLI. This runs the code the
+// simulated demo skips: spawning claude, the log file, the arguments, reading the result.
+const FAKE_CLAUDE = `#!/usr/bin/env node
+const { appendFileSync, writeFileSync, mkdirSync } = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const prompt = args[args.indexOf('-p') + 1] ?? ''
+appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify(args.filter((a) => a !== prompt)) + '\\n')
+const task = (prompt.match(/Task \\x60([a-z0-9-]+)\\x60/) ?? [])[1]
+const notePath = (re) => (prompt.match(re) ?? [])[1]
+let text = 'done'
+if (/You are the researcher/.test(prompt)) writeFileSync(notePath(/Write your note to: (\\S+)/), 'research')
+if (/You are the designer/.test(prompt)) writeFileSync(notePath(/Write your design note to: (\\S+)/), 'design: two columns')
+if (/You are the builder/.test(prompt)) {
+  mkdirSync('src', { recursive: true })
+  writeFileSync('src/' + task + '.txt', 'built\\n')
+  execFileSync('git', ['add', 'src'])
+  execFileSync('git', ['commit', '-qm', 'build(' + task + '): fake'])
+}
+if (/You are the (security )?reviewer/.test(prompt)) text = '\\x60\\x60\\x60json\\n{"verdict": "pass", "sensitive": false, "findings": []}\\n\\x60\\x60\\x60'
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'echo working' } }] } }))
+console.log(JSON.stringify({ type: 'result', subtype: 'success', result: text, total_cost_usd: 0.01, num_turns: 2 }))
+`
+
+test('a real run through a stand-in claude: logs, budget, design notes, merges', () => {
+  const p = project()
+  cpSync(join(KIT, 'claude', 'agents'), join(p.root, '.claude', 'agents'), { recursive: true })
+  p.sh('git', ['add', '-A'])
+  p.sh('git', ['commit', '-qm', 'agents'])
+  const bin = mkdtempSync(join(tmpdir(), 'net-werk-fake-claude-'))
+  writeFileSync(join(bin, 'claude'), FAKE_CLAUDE)
+  chmodSync(join(bin, 'claude'), 0o755)
+  const calls = join(bin, 'calls.jsonl')
+  writeFileSync(calls, '')
+  const run = spawnSync('node', ['harness/bin/workflow.mjs', '10'], {
+    cwd: p.root, encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: calls },
+  })
+  assert.equal(run.status, 0, run.stderr)
+  assert.doesNotMatch(run.stdout, /✗/, run.stdout)
+  for (const id of ['alpha', 'beta', 'gamma', 'delta']) assert.equal(p.status(id), 'done', `${id}\n${run.stdout}`)
+
+  const argv = readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.ok(argv.every((a) => a.includes('--max-budget-usd') && a.includes('--model')), 'every agent gets a model and a spend limit')
+  assert.ok(argv.some((a) => a.includes('--disallowedTools')), 'reviewers run without write tools')
+
+  const runDir = join(p.root, 'harness', 'runs', readdirSync(join(p.root, 'harness', 'runs'))[0])
+  assert.equal(readFileSync(join(runDir, 'notes', 'gamma-design.md'), 'utf8'), 'design: two columns')
+  const logs = readdirSync(join(runDir, 'agents'))
+  assert.ok(logs.includes('gamma-build-1.log'))
+  assert.match(readFileSync(join(runDir, 'agents', 'gamma-build-1.log'), 'utf8'), /echo working/, 'the agent log shows its tool calls')
+  assert.ok(!logs.some((f) => f.startsWith('alpha-design')), 'no designer session for a task outside its phases')
+  assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
 })

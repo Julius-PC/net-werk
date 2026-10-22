@@ -22,7 +22,7 @@
 // the run's spend limit is reached, or Claude reports a usage limit. Tasks already running
 // finish first. Nothing is pushed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, createWriteStream } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
@@ -170,8 +170,10 @@ async function main() {
     if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
     if (readOnly) args.push('--disallowedTools', 'Write,Edit,MultiEdit,NotebookEdit')
 
-    const out = createWriteStream(logPath, { flags: 'a' })
+    // spawn() needs an open file descriptor for the log, not a stream that has not opened yet.
+    const out = openSync(logPath, 'a')
     const fmt = spawn('node', [join(ROOT, 'harness', 'bin', 'stream.mjs')], { stdio: ['pipe', out, out] })
+    const fmtDone = new Promise((r) => fmt.on('close', r))
     const child = spawn('claude', args, { cwd: ctx.wt, stdio: ['ignore', 'pipe', 'pipe'] })
     let result = null
     let stderr = ''
@@ -189,6 +191,8 @@ async function main() {
     child.stderr.on('data', (c) => { stderr += c })
     const code = await new Promise((r) => child.on('close', r))
     fmt.stdin.end()
+    await fmtDone
+    closeSync(out)
     const text = result?.result ?? stderr
     return { ok: code === 0 && result?.subtype === 'success', text, cost: result?.total_cost_usd ?? 0, turns: result?.num_turns ?? null, usage: isUsageLimit(text) || isUsageLimit(stderr) }
   }
@@ -390,7 +394,17 @@ async function main() {
       raw('')
       raw(`── iteration ${started}/${settings.max_tasks_per_run}: ${id} (slot w${slot}) ──`)
       active.set(id, runTask(id, `w${slot}`)
-        .catch((err) => { say(`✗ ${id}: ${err.message}`); return 'failed' })
+        .catch(async (err) => {
+          // A crash in the runner itself: the task goes back to the queue with the error in its
+          // notes, so it is not left in doing with nobody working on it.
+          say(`✗ ${id}: ${err.message}`)
+          emit('task-end', { task: id, result: 'failed', reason: clip(err.message, 200) })
+          await serial(async () => {
+            await graph('set', id, 'todo', '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
+            await run('git', ['commit', '-qm', `workflow(${id}): runner error`, '--', join('harness', 'graph', `${id}.md`)])
+          }).catch(() => {})
+          return 'failed'
+        })
         .finally(() => { active.delete(id); slots.delete(`w${slot}`) }))
     }
     if (!active.size) {
