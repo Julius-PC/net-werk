@@ -106,11 +106,11 @@ project (it never overwrites existing files):
 | `bin/verify.mjs` | the gates every task must pass — add your tests, build and checks |
 | `schema/task.schema.json` | what a task file may contain |
 | `prompts/build.md`, `plan.md` | what one iteration does, and how the graph is re-derived from the specs |
-| `workflow.json`, `bin/workflow.mjs` | the agent workflow: several tasks at once, each through research, tests, build, gates, review and security review (below) |
+| `workflow.json`, `bin/workflow.mjs` | the agent workflow: several tasks at once, each through research, design (UI tasks only), tests, build, gates, review and security review (below) |
 | `bin/approve.mjs` | merge a task the workflow left waiting for you, or send it back with a note |
 
-`init` also copies six agents into `.claude/agents/`, where Claude Code finds them in your own
-sessions too: `planner`, `researcher`, `test-writer`, `builder`, `reviewer` and
+`init` also copies seven agents into `.claude/agents/`, where Claude Code finds them in your own
+sessions too: `planner`, `researcher`, `designer`, `test-writer`, `builder`, `reviewer` and
 `security-reviewer`. Each reads the project's `CLAUDE.md`, so a project's own rules (privacy,
 money, licences) reach every agent without changing the kit.
 
@@ -126,13 +126,16 @@ work. The workflow runner (`workflow.mjs`, ▶ in **workflow** mode) runs the st
 | --- | --- | --- |
 | Tasks at once | one | every ready task, up to `max_parallel` (default 4) |
 | Where it builds | the current branch | one git worktree and branch per task (`wf/<id>`) |
-| Agents per task | one | researcher, test writer, builder, reviewer, security reviewer |
+| Agents per task | one | researcher, designer (UI tasks), test writer, builder, reviewer, security reviewer |
 | Who checks the work | the same agent, through the gates | the gates, then a reviewer and a security reviewer that did not write it |
 | A failed check | the agent fixes it | the findings go into the task's notes and a new builder tries again, up to `attempts`, then the task is blocked |
 | When it lands | when the agent commits | merged automatically, unless the security reviewer marks it sensitive or the merge conflicts; then it waits in `approve` for you |
 
 Two task statuses come with it: `review` (built on its branch, being checked) and `approve`
-(passed, waiting for you). Each run writes `harness/runs/<run>/events.jsonl`; net-werk reads it to
+(passed, waiting for you). A step with a `phases` list runs only for tasks in those phases: the
+kit's `design` step runs for `ui` and `design` tasks, and the designer writes a note (layout,
+tokens, components, states, accessibility, what must not change) that the builder follows and
+the reviewer checks. Each run writes `harness/runs/<run>/events.jsonl`; net-werk reads it to
 show which agent is on which task. Nothing is pushed. `net-werk demo` runs the real runner with
 simulated agents, so you can watch it without calling a model.
 

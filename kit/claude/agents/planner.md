@@ -20,6 +20,8 @@ build it. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
   `harness/schema/task.schema.json`). Each task fits one builder session, has `depends_on`
   for real order only, observable `acceptance` lines, a `spec:` path, and a `verify:` command
   when one exists.
+- Give work on screens and visual design the phase `ui` (or `design`), so the workflow's
+  designer plans it before it is built. Check `harness/workflow.json` for the phases it lists.
 - `owner: human` for anything only a person can do: accounts, credentials, payments, legal
   terms, taste, DNS.
 - If the specs changed direction: drop superseded tasks with notes saying what replaced them,

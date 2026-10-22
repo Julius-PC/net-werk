@@ -3,7 +3,7 @@
   "title": "Build and review one task",
   "status": "running",
   "trigger": {"kind": "called", "when": "▶ in net-werk, mode workflow, or: node harness/bin/workflow.mjs"},
-  "goal": "Take every ready task, research it, write its tests, build it, check it twice, and merge it unless a person should look first.",
+  "goal": "Take every ready task, research it, design it if it is UI work, write its tests, build it, check it twice, and merge it unless a person should look first.",
   "settings": {
     "parallel": "auto",
     "max_parallel": 4,
@@ -17,6 +17,7 @@
   "steps": [
     {"id": "start", "kind": "start", "label": "A task is ready", "note": "Every dependency is done and the task is owned by an agent. Each ready task gets its own copy of this workflow, in its own git worktree and branch, up to max_parallel at once."},
     {"id": "research", "kind": "agent", "agent": "researcher", "model": "claude-sonnet-5-5", "label": "Research the task", "output": "a research note: the recommended way (API, library, framework) with sources", "on_fail": "the builder starts without a note"},
+    {"id": "design", "kind": "agent", "agent": "designer", "model": "claude-sonnet-5-5", "label": "Design the screen", "phases": ["ui", "design"], "output": "a design note: layout and breakpoints, tokens, components to reuse, states, accessibility, what must not change", "on_fail": "the builder starts without a design note", "note": "Runs only for tasks whose phase is listed in phases; other tasks go straight to the tests."},
     {"id": "tests", "kind": "agent", "agent": "test-writer", "model": "claude-sonnet-5-5", "label": "Write the tests", "output": "failing tests, one per acceptance line, committed on the task branch", "on_fail": "the builder writes the tests"},
     {"id": "build", "kind": "agent", "agent": "builder", "model": "claude-sonnet-5-5", "label": "Build the task", "output": "commits on the task branch that make the tests and gates pass", "on_fail": "BLOCKED: the task is set blocked with the builder's reason"},
     {"id": "checks", "kind": "script", "label": "Run the gates", "run": "node harness/bin/verify.mjs (and the task's verify: command)", "output": "pass or fail", "on_fail": "back to a new builder, with the failing output in notes"},
@@ -29,7 +30,8 @@
   ],
   "edges": [
     {"from": "start", "to": "research"},
-    {"from": "research", "to": "tests"},
+    {"from": "research", "to": "design"},
+    {"from": "design", "to": "tests"},
     {"from": "tests", "to": "build"},
     {"from": "build", "to": "checks"},
     {"from": "checks", "to": "review", "when": "pass"},

@@ -882,7 +882,7 @@ function workflowBlock(d, t) {
     const who = s.agent ? `${words(s.agent)}${s.model ? ` · ${shortModel(s.model)}` : ''}` : s.kind === 'approval' ? 'you' : s.kind === 'script' ? 'plain code' : ''
     const v = st?.verdict
     const res = cls === 'now' ? 'working on it now' : cls === 'stalled' ? 'cut off: nothing is running' : cls === 'waiting' ? esc(i.reason ?? 'waiting for you')
-      : cls === 'skipped' ? 'not needed' : st?.result ? `${esc(st.result)}${v?.findings?.length ? ` · ${v.findings.length} finding${v.findings.length === 1 ? '' : 's'}` : ''}${v?.sensitive ? ' · sensitive' : ''}${st.note ? ` · ${esc(st.note)}` : ''}` : ''
+      : cls === 'skipped' ? (st?.note ? `not needed · ${esc(st.note)}` : 'not needed') : st?.result ? `${esc(st.result)}${v?.findings?.length ? ` · ${v.findings.length} finding${v.findings.length === 1 ? '' : 's'}` : ''}${v?.sensitive ? ' · sensitive' : ''}${st.note ? ` · ${esc(st.note)}` : ''}` : ''
     return `<li class="${cls}" ${agent ? `data-tip="step:${esc(s.id)}"` : ''}><b>${esc(s.label)}</b>${who ? `<span class="who">${esc(who)}</span>` : ''}${res ? `<span class="res">${res}</span>` : ''}</li>`
   })
   const tries = i.history.filter((h) => h.result === 'fail' || h.result === 'failed')
@@ -1000,7 +1000,7 @@ function renderWorkflowView(d, w) {
     if (s.id === sel.step && sel.state === 'running') return live ? 'st-now' : 'st-failed'
     if (s.id === sel.step && sel.state === 'waiting') return 'st-waiting'
     if (s.kind === 'start' || (s.kind === 'end' && sel.state === 'merged')) return 'st-done'
-    return st ? (st.state === 'failed' ? 'st-failed' : 'st-done') : 'st-pending'
+    return st ? (st.state === 'failed' ? 'st-failed' : st.state === 'skipped' ? 'st-pending' : 'st-done') : 'st-pending'
   }
   const W = width + 200
   // The loop around the workflow: a box above it and a dotted line from the end back up to it.
@@ -1071,6 +1071,7 @@ function stepInfo(d, w, s, here) {
   return `<div class="wfinfo"><h4>${esc(s.label)}</h4>
     ${agent ? `<p><b>${esc(words(agent.name))}</b>${s.model ? ` · ${esc(s.model)}` : ''}: ${esc(agent.description)}</p>` : s.agent ? `<p>Agent <b>${esc(s.agent)}</b> (no .claude/agents/${esc(s.agent)}.md in this project)</p>` : ''}
     ${s.note ? `<p>${esc(s.note)}</p>` : ''}
+    ${s.phases?.length ? `<p>Only for tasks in phase ${s.phases.map((p) => `<code>${esc(p)}</code>`).join(' or ')}.</p>` : ''}
     ${s.run ? `<p>Runs: <code>${esc(s.run)}</code></p>` : ''}
     ${s.output ? `<p>Produces: ${esc(s.output)}</p>` : ''}
     ${s.on_fail ? `<p>If it fails: ${esc(s.on_fail)}</p>` : ''}
@@ -1092,7 +1093,7 @@ function tipFor(key) {
     if (!s) return null
     const a = s.agent ? w.agents[s.agent] : null
     return `<b>${esc(s.label)}</b><span class="who">${s.agent ? `${esc(words(s.agent))}${s.model ? ` · ${esc(shortModel(s.model))}` : ''}` : esc(s.kind)}</span>
-      ${a ? `<p>${esc(a.description)}</p>` : ''}${s.output ? `<p>Produces: ${esc(s.output)}</p>` : ''}`
+      ${a ? `<p>${esc(a.description)}</p>` : ''}${s.output ? `<p>Produces: ${esc(s.output)}</p>` : ''}${s.phases?.length ? `<p>Only for ${esc(s.phases.join(' and '))} tasks.</p>` : ''}`
   }
   if (key.startsWith('task:')) {
     const i = instanceOf(d, key.slice(5))

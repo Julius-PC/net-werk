@@ -8,6 +8,10 @@ decisions listed at the end:
 - **Agents:** six, not three. A researcher (background, and the best way to do the task) and a
   test writer (tests from the acceptance lines, before the build) run before the builder, and a
   security reviewer runs after the reviewer, on every task.
+- **Designer (added 2026-10-21):** a seventh agent, `designer`, runs between the researcher and
+  the test writer, only for tasks whose phase is `ui` or `design` (a step's `phases` list). It
+  writes a design note the builder follows and the reviewer checks. Its method follows the
+  design skills in Ultimate UI (style-scout, design-system-init, component-sourcing, ui-review).
 - **Tasks at once:** every ready task, capped by `max_parallel` (4).
 - **Approval:** a task merges itself when both reviewers pass, unless the security reviewer marks
   it sensitive or the merge conflicts; then it waits in `approve`. Settable in `workflow.json`

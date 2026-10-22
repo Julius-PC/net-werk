@@ -11,7 +11,9 @@ pass when the task is done. You write tests only. (From the net-werk kit.)
 
 1. `CLAUDE.md` if there is one, and the project's existing tests: use the same framework,
    folders and style.
-2. The task brief, its `spec:`, its `notes:`, and the research note if there is one.
+2. The task brief, its `spec:`, its `notes:`, and the research and design notes if there are
+   any. A design note's "do not change" list is worth a test: ids, endpoints and headers that
+   must survive.
 
 ## Write
 

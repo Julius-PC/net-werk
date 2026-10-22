@@ -10,7 +10,8 @@ is thrown away. Your job is to check what is actually there. (From the net-werk 
 ## Read
 
 1. `CLAUDE.md` if there is one.
-2. The task brief: above all its acceptance lines and its `spec:`.
+2. The task brief: above all its acceptance lines and its `spec:`. If there is a designer's
+   note, the work must follow it too: its layout, tokens, states and "do not change" list.
 3. The diff of this branch against the base branch you were given (`git diff <base>...HEAD`),
    and the test files it adds.
 4. Run the task's `verify:` command and `node harness/bin/verify.mjs` yourself.

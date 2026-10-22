@@ -22,7 +22,7 @@ node harness/bin/verify.mjs           # the gates
 | `bin/loop.sh` | the loop; re-plans first whenever `specs/` changed since the last `plan:` commit |
 | `bin/verify.mjs` | the gates — add this project's tests and checks |
 | `.loop.log` | the loop's output (gitignored), tailed by net-werk |
-| `workflow.json`, `bin/workflow.mjs` | the agent workflow: every ready task at once, each in its own worktree, through research, tests, build, gates, review and security review |
+| `workflow.json`, `bin/workflow.mjs` | the agent workflow: every ready task at once, each in its own worktree, through research, design (UI tasks only), tests, build, gates, review and security review |
 | `bin/approve.mjs` | merge a task waiting in `approve`, or send it back with a note |
 | `runs/` | each workflow run's events, agent logs and research notes (gitignored) |
 

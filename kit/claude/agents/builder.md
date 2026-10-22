@@ -12,7 +12,9 @@ builders working on other tasks at the same time cannot get in your way. (From t
 1. `CLAUDE.md` if there is one: its rules outrank finishing the task.
 2. The task brief you were given, its `spec:`, and its `notes:`. Notes from a reviewer mean an
    earlier attempt failed: fix exactly what they say.
-3. The research note and the test writer's tests, if there are any.
+3. The research note, the designer's note and the test writer's tests, if there are any. A
+   design note is the plan for how the screen looks: follow it, and say in your commit message
+   where you departed from it and why.
 4. The code the task touches, with parallel read-only subagents. Do not assume something is
    missing before checking.
 

@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit } from '../kit/harness/bin/workflow.mjs'
+import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit, stepApplies } from '../kit/harness/bin/workflow.mjs'
 import { instancesFrom, loadWorkflow } from '../lib/project.mjs'
 import { controls } from '../lib/control.mjs'
 
@@ -20,7 +20,8 @@ const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 
 /* ---------- the runner's choices ------------------------------------------------ */
 
 test('a step with one way out takes it; a branch follows its outcome', () => {
-  assert.equal(nextEdge(WORKFLOW, 'research', 'done').to, 'tests')
+  assert.equal(nextEdge(WORKFLOW, 'research', 'done').to, 'design')
+  assert.equal(nextEdge(WORKFLOW, 'design', 'done').to, 'tests')
   assert.equal(nextEdge(WORKFLOW, 'review', 'pass').to, 'security')
   const back = nextEdge(WORKFLOW, 'review', 'fail')
   assert.equal(back.to, 'build')
@@ -28,6 +29,18 @@ test('a step with one way out takes it; a branch follows its outcome', () => {
   assert.equal(nextEdge(WORKFLOW, 'sensitive', 'yes').to, 'approve')
   assert.equal(nextEdge(WORKFLOW, 'sensitive', 'no').to, 'merge')
   assert.equal(nextEdge(WORKFLOW, 'end', 'done'), null)
+})
+
+test('a step with phases runs only for tasks in those phases; the designer runs for UI work', () => {
+  const design = WORKFLOW.steps.find((s) => s.agent === 'designer')
+  assert.ok(design, 'the kit workflow has a designer step')
+  assert.ok(stepApplies(design, 'ui'))
+  assert.ok(!stepApplies(design, 'api'))
+  assert.ok(!stepApplies(design, null), 'a task with no phase skips a phase-only step')
+  assert.ok(stepApplies({ id: 'build' }, 'api'), 'a step without phases runs for every task')
+  const designer = readFileSync(join(KIT, 'claude', 'agents', 'designer.md'), 'utf8')
+  assert.match(designer, /never changes code/i)
+  assert.match(designer, /<task>-design\.md/)
 })
 
 test('parallel "auto" starts every ready task up to max_parallel', () => {
@@ -114,12 +127,12 @@ function project({ simulate } = {}) {
   sh('git', ['config', 'user.email', 'test@net-werk.invalid'])
   cpSync(join(KIT, 'harness'), join(root, 'harness'), { recursive: true })
   mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
-  const task = (id, status, deps = [], owner = 'agent') => writeFileSync(join(root, 'harness', 'graph', `${id}.md`),
-    `---\nid: ${id}\ntitle: Do the ${id} part\nphase: core\nstatus: ${status}\nowner: ${owner}\ndepends_on: [${deps.join(', ')}]\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
+  const task = (id, status, deps = [], owner = 'agent', phase = 'core') => writeFileSync(join(root, 'harness', 'graph', `${id}.md`),
+    `---\nid: ${id}\ntitle: Do the ${id} part\nphase: ${phase}\nstatus: ${status}\nowner: ${owner}\ndepends_on: [${deps.join(', ')}]\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
   task('base', 'done')
   task('alpha', 'todo', ['base'])
   task('beta', 'todo', ['base'])
-  task('gamma', 'todo', ['base'])
+  task('gamma', 'todo', ['base'], 'agent', 'ui')
   task('delta', 'todo', ['alpha', 'beta'])
   task('key', 'todo', [], 'human')
   if (simulate) {
@@ -189,6 +202,14 @@ test('a whole simulated run: parallel, a failed review retried, one task waiting
   assert.ok(at('delta', 'task-start') > at('alpha', 'task-end'))
   assert.ok(at('delta', 'task-start') > at('beta', 'task-end'))
   assert.ok(at('gamma', 'task-start') < at('alpha', 'task-end'), 'alpha, beta and gamma ran side by side')
+
+  // gamma is UI work, so the designer ran for it and wrote a note; alpha is not, so it skipped.
+  const designEnd = (task) => events.find((e) => e.task === task && e.event === 'step-end' && e.step === 'design')
+  assert.equal(designEnd('gamma').result, 'done')
+  assert.equal(designEnd('alpha').result, 'skipped')
+  assert.ok(readFileSync(join(p.root, 'harness/runs', runDir, 'notes', 'gamma-design.md'), 'utf8').includes('design'))
+  assert.equal(byTask.alpha.steps.design.state, 'skipped')
+  assert.equal(byTask.gamma.steps.design.state, 'done')
 
   // You approve gamma: merged, done, recorded in the run.
   const ok = spawnSync('node', ['harness/bin/approve.mjs', 'gamma'], { cwd: p.root, encoding: 'utf8' })

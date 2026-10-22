@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // The workflow runner. Where loop.sh runs one agent on one task at a time, this runs every
 // ready task at once (up to a limit), each through the steps in harness/workflow.json, each in
-// its own git worktree and branch, with separate agents for research, tests, building, review
-// and security review. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
+// its own git worktree and branch, with separate agents for research, design (UI tasks only),
+// tests, building, review and security review.
+// (From the net-werk kit: https://github.com/Julius-PC/net-werk)
 //
 //   node harness/bin/workflow.mjs [max-tasks]     start a run; stops on its own
 //
@@ -14,6 +15,7 @@
 //   harness/runs/<run>/events.jsonl              one JSON object per line (what net-werk reads)
 //   harness/runs/<run>/agents/<task>-<step>-<attempt>.log   each agent's tool calls, live
 //   harness/runs/<run>/notes/<task>-research.md  the researcher's note
+//   harness/runs/<run>/notes/<task>-design.md    the designer's note (UI tasks)
 //   harness/.loop.log                            run header, one line per step, the stop line
 //
 // Stops when: nothing is ready for an agent, every task is done, it started max-tasks tasks,
@@ -35,6 +37,13 @@ export function nextEdge(workflow, stepId, outcome) {
   const out = workflow.edges.filter((e) => e.from === stepId)
   if (out.length <= 1) return out[0] ?? null
   return out.find((e) => e.when === outcome) ?? null
+}
+
+// Whether a step runs for a task. A step with a `phases` list runs only for tasks in one of
+// those phases (the designer runs for UI work); a step without one runs for every task.
+export function stepApplies(step, phase) {
+  if (!Array.isArray(step.phases)) return true
+  return step.phases.includes(phase)
 }
 
 // Which ready tasks to start now. `parallel: "auto"` means as many as are ready, capped by
@@ -150,6 +159,7 @@ async function main() {
       `- Task \`${ctx.id}\`, attempt ${ctx.attempt} of ${settings.attempts}. Its brief is below.`,
       `- You are in a git worktree on branch \`${ctx.branch}\`. The base branch is \`${base}\`.`,
       step.agent === 'researcher' ? `- Write your note to: ${ctx.notePath}` : existsSync(ctx.notePath) ? `- The researcher's note: ${ctx.notePath}` : null,
+      step.agent === 'designer' ? `- Write your design note to: ${ctx.designPath}` : existsSync(ctx.designPath) ? `- The designer's note, which the work must follow: ${ctx.designPath}` : null,
       ctx.findings ? `- Findings from the last attempt, to fix first:\n${ctx.findings}` : null,
       '', ctx.brief,
     ].filter((l) => l !== null).join('\n')
@@ -189,6 +199,7 @@ async function main() {
     line(`agent started (simulated ${step.agent})`)
     const lines = {
       researcher: ['▸ read specs', '▸ WebSearch best way to do this', '» found an official API and a maintained library'],
+      designer: ['▸ read DESIGN.md and the tokens', '▸ read the screens this task touches', '» layout, states and accessibility decided'],
       'test-writer': ['▸ read the acceptance lines', `▸ write tests/${ctx.id}.test.txt`, '▸ $ npm test (fails, as it should)'],
       builder: ['▸ subagent: read the code this task touches', `▸ write src/${ctx.id}.txt`, '▸ $ npm test', '▸ $ git commit'],
       reviewer: [`▸ $ git diff ${base}...HEAD`, '▸ $ npm test', '» checking each acceptance line'],
@@ -203,6 +214,7 @@ async function main() {
     }
     let text = 'done'
     if (step.agent === 'researcher') writeFileSync(ctx.notePath, `# ${ctx.id}: research (simulated)\n\n**Recommendation:** use the documented API.\n`)
+    if (step.agent === 'designer') writeFileSync(ctx.designPath, `# ${ctx.id}: design (simulated)\n\n**Layout:** one column on a phone, two from 900px.\n`)
     if (step.agent === 'test-writer') await commit(`tests/${ctx.id}.test.txt`, `test(${ctx.id}): tests from the acceptance lines`)
     if (step.agent === 'builder') await commit(`src/${ctx.id}.txt`, `build(${ctx.id}): simulated build`)
     if (step.agent === 'reviewer') {
@@ -223,7 +235,9 @@ async function main() {
   async function runTask(id, slot) {
     const branch = `wf/${id}`
     const wt = join(ROOT, 'harness', '.worktrees', id)
-    const title = (await graph('brief', id)).stdout.match(/^title:\s+(.*)$/m)?.[1] ?? id
+    const head = (await graph('brief', id)).stdout
+    const title = head.match(/^title:\s+(.*)$/m)?.[1] ?? id
+    const phase = head.match(/^phase:\s+(.*)$/m)?.[1]?.trim() ?? null
     let attempt = 1
     await serial(async () => {
       if (!existsSync(wt)) {
@@ -233,7 +247,8 @@ async function main() {
       await graph('set', id, 'doing', '--claim', slot, '--branch', branch, '--attempts', String(attempt))
     })
     emit('task-start', { task: id, title, slot, branch, worktree: `harness/.worktrees/${id}` })
-    const ctx = { id, branch, wt, attempt, findings: null, notePath: join(runDir, 'notes', `${id}-research.md`) }
+    const notes = join(runDir, 'notes')
+    const ctx = { id, branch, wt, attempt, findings: null, notePath: join(notes, `${id}-research.md`), designPath: join(notes, `${id}-design.md`) }
     const finish = async (result, extra = {}) => {
       // A task that stops anywhere but merged keeps its new status in a commit of its own, so the
       // project's working tree is clean and the history shows why it stopped.
@@ -259,6 +274,11 @@ async function main() {
         // nothing to do
       } else if (step.kind === 'agent') {
         if (step.agent === 'security-reviewer' && settings.security === 'off') { step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'pass')?.to); continue }
+        if (!stepApplies(step, phase)) {
+          emit('step-end', { task: id, step: step.id, agent: step.agent, result: 'skipped', note: `only for ${step.phases.join(', ')} tasks` })
+          step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'done')?.to)
+          continue
+        }
         ctx.brief = (await graph('brief', id)).stdout
         emit('step-start', { task: id, step: step.id, agent: step.agent, model: step.model, attempt: ctx.attempt, slot })
         say(`» ${id}: ${step.agent} started (attempt ${ctx.attempt})`)
@@ -297,7 +317,7 @@ async function main() {
             continue
           }
         } else {
-          // researcher and test writer: a failure is noted, and the next step goes ahead.
+          // researcher, designer and test writer: a failure is noted, and the next step goes ahead.
           emit('step-end', { task: id, step: step.id, agent: step.agent, result: res.ok ? 'done' : 'failed', note: res.ok ? null : clip(res.text, 200), cost_usd: res.cost, turns: res.turns })
         }
         say(`» ${id}: ${step.agent} ${outcome === 'done' ? 'finished' : outcome}`)
