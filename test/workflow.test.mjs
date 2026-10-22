@@ -250,7 +250,13 @@ const args = process.argv.slice(2)
 const prompt = args[args.indexOf('-p') + 1] ?? ''
 appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify(args.filter((a) => a !== prompt)) + '\\n')
 const task = (prompt.match(/Task \\x60([a-z0-9-]+)\\x60/) ?? [])[1]
-const notePath = (re) => (prompt.match(re) ?? [])[1]
+// Like the real CLI, it may write outside its working folder only into a folder given by --add-dir.
+const added = args.flatMap((a, i) => (args[i - 1] === '--add-dir' ? [a] : []))
+const notePath = (re) => {
+  const p = (prompt.match(re) ?? [])[1]
+  if (!added.some((d) => p.startsWith(d + '/'))) throw new Error('write denied: ' + p)
+  return p
+}
 let text = 'done'
 if (/You are the researcher/.test(prompt)) writeFileSync(notePath(/Write your note to: (\\S+)/), 'research')
 if (/You are the designer/.test(prompt)) writeFileSync(notePath(/Write your design note to: (\\S+)/), 'design: two columns')
@@ -286,6 +292,7 @@ test('a real run through a stand-in claude: logs, budget, design notes, merges',
   const argv = readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   assert.ok(argv.every((a) => a.includes('--max-budget-usd') && a.includes('--model')), 'every agent gets a model and a spend limit')
   assert.ok(argv.some((a) => a.includes('--disallowedTools')), 'reviewers run without write tools')
+  assert.ok(argv.every((a) => a.includes('--add-dir')), 'every agent can reach the run notes')
 
   const runDir = join(p.root, 'harness', 'runs', readdirSync(join(p.root, 'harness', 'runs'))[0])
   assert.equal(readFileSync(join(runDir, 'notes', 'gamma-design.md'), 'utf8'), 'design: two columns')

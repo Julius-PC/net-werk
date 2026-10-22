@@ -169,6 +169,9 @@ async function main() {
     // Each agent session stops itself at the per-agent limit; the run's limit only stops new tasks.
     if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
     if (readOnly) args.push('--disallowedTools', 'Write,Edit,MultiEdit,NotebookEdit')
+    // The notes live in the run folder, outside the task's worktree, where an agent may not write
+    // unless the folder is added. The researcher and designer write there; the rest read.
+    args.push('--add-dir', dirname(ctx.notePath))
 
     // spawn() needs an open file descriptor for the log, not a stream that has not opened yet.
     const out = openSync(logPath, 'a')
@@ -324,7 +327,11 @@ async function main() {
           }
         } else {
           // researcher, designer and test writer: a failure is noted, and the next step goes ahead.
-          emit('step-end', { task: id, step: step.id, agent: step.agent, result: res.ok ? 'done' : 'failed', note: res.ok ? null : clip(res.text, 200), cost_usd: res.cost, turns: res.turns })
+          // A researcher or designer that ends without writing its note has failed, whatever it says.
+          const notePath = step.agent === 'researcher' ? ctx.notePath : step.agent === 'designer' ? ctx.designPath : null
+          const noNote = res.ok && notePath && !existsSync(notePath)
+          const ok = res.ok && !noNote
+          emit('step-end', { task: id, step: step.id, agent: step.agent, result: ok ? 'done' : 'failed', note: ok ? null : noNote ? `no note written: ${clip(res.text, 160)}` : clip(res.text, 200), cost_usd: res.cost, turns: res.turns })
         }
         say(`» ${id}: ${step.agent} ${outcome === 'done' ? 'finished' : outcome}`)
       } else if (step.id === 'checks') {
