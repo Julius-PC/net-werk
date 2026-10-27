@@ -553,7 +553,31 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
   .stats { display: none; }
   .steps span { display: none; }
 }
+/* ---------- inside Keng (?in=keng) ----------------------------------------------
+   Keng's sidebar carries the name and the theme, so this page hides its own brand and theme
+   button. The graph stays the main view at every width a laptop gives the frame: the status
+   cards keep their column on the left, and below 1180px the details panel slides over the
+   graph's right side (Details, or click a task) instead of everything stacking. */
+.details-btn, .inspector-close { display: none; }
+.tabs .inspector-close { flex: none; width: 34px; font-size: 17px; line-height: 1; }
+:root[data-embed="keng"] body { grid-template-columns: 272px minmax(0, 1fr) 340px; }
+:root[data-embed="keng"] .top { grid-template-columns: minmax(0, 1fr) auto auto auto; padding-top: 12px; }
+:root[data-embed="keng"] .brand, :root[data-embed="keng"] .theme { display: none; }
+@media (max-width: 1180px) and (min-width: 641px) {
+  :root[data-embed="keng"] body { grid-template: "top top" auto "rail canvas" 1fr / 248px minmax(0, 1fr); height: 100vh; overflow: hidden; }
+  :root[data-embed="keng"] .rail { overflow: auto; }
+  :root[data-embed="keng"] .details-btn, :root[data-embed="keng"] .inspector-close { display: inline-flex; align-items: center; justify-content: center; }
+  :root[data-embed="keng"] .inspector {
+    grid-area: canvas; justify-self: end; width: min(360px, 100%); margin: 10px; z-index: 5;
+    box-shadow: -18px 0 44px rgba(0, 0, 0, .3);
+    transform: translateX(calc(100% + 24px)); visibility: hidden;
+    transition: transform .3s cubic-bezier(.2, .75, .2, 1), visibility 0s linear .3s;
+  }
+  :root[data-embed="keng"] .inspector.open { transform: none; visibility: visible; transition: transform .3s cubic-bezier(.2, .75, .2, 1), visibility 0s; }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  :root[data-embed="keng"] .inspector, :root[data-embed="keng"] .inspector.open { transition: none; }
   .edge.flow, .edge.unlock, .chip, .floater, .burst, .node.just-done .frame, .node.just-ready .frame,
   .steps li.now::before, .steps li.now::after, .node.doing .dot, .run .state i, .runstate .l i, .runbtn.busy svg, .pop { animation: none !important; }
 }

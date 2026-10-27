@@ -6,7 +6,17 @@
   <title>net-werk</title>
   <link rel="preload" href="/fonts/outfit-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
-  <script>try { const t = localStorage.getItem('theme'); if (t) document.documentElement.dataset.theme = t } catch {}</script>
+  <script>
+    // Inside Keng (?in=keng, in a frame): Keng's sidebar carries the name and the theme, so this
+    // page hides its own and takes the theme it is given. Opened directly, it keeps its own.
+    try {
+      const q = new URLSearchParams(location.search), d = document.documentElement
+      if (q.get('in') === 'keng' && window.parent !== window) {
+        d.dataset.embed = 'keng'
+        const t = q.get('theme'); if (t === 'dark' || t === 'light') d.dataset.theme = t
+      } else { const t = localStorage.getItem('theme'); if (t) d.dataset.theme = t }
+    } catch {}
+  </script>
 </head>
 <body>
   <header class="top">
@@ -18,6 +28,7 @@
     </div>
     <div class="live" id="live" title="Live connection"><i></i><span>connecting</span></div>
     <button class="theme" id="theme" type="button" aria-label="Switch to light theme">☀</button>
+    <button class="tb details-btn" id="detailsBtn" type="button" aria-expanded="false" aria-controls="inspector">Details</button>
   </header>
 
   <aside class="rail" aria-label="Status">
@@ -96,11 +107,12 @@
     <div class="toast" id="toast" role="status"></div>
   </main>
 
-  <aside class="inspector" aria-label="Details">
+  <aside class="inspector" id="inspector" aria-label="Details">
     <div class="tabs" role="tablist">
       <button role="tab" data-tab="task" aria-selected="false">Task</button>
       <button role="tab" data-tab="commits" aria-selected="true">Commits</button>
       <button role="tab" data-tab="log" aria-selected="false">Loop log</button>
+      <button class="inspector-close" id="inspectorClose" type="button" aria-label="Close details">×</button>
     </div>
     <div class="pane" data-pane="task" hidden>
       <div id="detail" class="detail empty">Click a task in the graph to see its brief, acceptance and history.</div>

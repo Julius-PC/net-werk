@@ -292,6 +292,10 @@ The page shows private plans and can start processes, so:
 - Every response sends `Content-Security-Policy: frame-ancestors 'self'`, so no other web page
   can show the dashboard in a hidden frame and lead a click onto ▶ or Approve. To show net-werk
   inside your own local dashboard, list that dashboard's origin in `NET_WERK_FRAME_ANCESTORS`.
+- Framed with `?in=keng` (and `&theme=dark` or `light`), the page drops its own brand and theme
+  button and keeps the graph as the main view, for a dashboard that has its own. The framing page
+  can change the theme by posting `{type: "keng-theme", theme}`; the page takes that message from
+  its parent only, and it sets the theme and nothing else.
 
 A loop started from the page keeps running if the server stops. Whatever `loop.sh` grants the
 agent (for example `--permission-mode acceptEdits`) is the real trust decision; net-werk just

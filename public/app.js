@@ -825,6 +825,7 @@ function tweenView(to, ms = 900) {
 function select(id) {
   state.selected = id
   showTab('task')
+  if (embedded && detailsOverlay.matches) openDetails(true)
   render()
   const p = state.pos.get(id)
   if (p && state.view) {
@@ -893,10 +894,10 @@ function workflowBlock(d, t) {
 }
 
 function showTab(name) {
-  document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)))
+  document.querySelectorAll('.tabs button[data-tab]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)))
   document.querySelectorAll('.pane').forEach((p) => (p.hidden = p.dataset.pane !== name))
 }
-document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)))
+document.querySelectorAll('.tabs button[data-tab]').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)))
 
 // Faint corner readout, like the reference's T/I/N/S stats.
 function renderStats(d) {
@@ -1343,5 +1344,33 @@ $('theme').addEventListener('click', () => {
 })
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', paintThemeButton)
 paintThemeButton()
+
+/* ---------- inside Keng ------------------------------------------------------- */
+// Keng frames this page with ?in=keng (index.html marks it before the first paint). Keng's
+// sidebar carries the theme: it comes in the URL and, when JC flips it, as a message. Only the
+// parent may send it, and only a page frame-ancestors allows can be the parent; the message sets
+// the theme and nothing else.
+
+const embedded = document.documentElement.dataset.embed === 'keng'
+if (embedded) {
+  window.addEventListener('message', (e) => {
+    if (e.source !== window.parent || e.data?.type !== 'keng-theme') return
+    if (e.data.theme !== 'dark' && e.data.theme !== 'light') return
+    document.documentElement.dataset.theme = e.data.theme
+    paintThemeButton()
+  })
+}
+
+// In a frame narrower than 1180px the details panel slides over the graph's right side instead
+// of stacking under it (style.css), so the graph stays the main view. Details opens it, and so
+// does clicking a task.
+const detailsOverlay = matchMedia('(max-width: 1180px) and (min-width: 641px)')
+function openDetails(open) {
+  $('inspector').classList.toggle('open', open)
+  $('detailsBtn').setAttribute('aria-expanded', String(open))
+}
+$('detailsBtn').addEventListener('click', () => openDetails(!$('inspector').classList.contains('open')))
+$('inspectorClose').addEventListener('click', () => openDetails(false))
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && embedded) openDetails(false) })
 
 loadProjects()
