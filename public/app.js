@@ -18,6 +18,7 @@ const STAGES = ['orient', 'implement', 'verify', 'commit']
 
 const state = {
   slug: null,
+  wt: null, // the worktree being shown (its folder name), or null for the repo's own checkout
   data: null,
   selected: null,
   view: null,
@@ -35,15 +36,29 @@ const state = {
 
 /* ---------- projects & routing ---------------------------------------------- */
 
+// One tab per project. A project's worktrees (<repo>/.claude/worktrees/<name>) are checkouts
+// inside its tab, at /p/<project>/<worktree>; an old /p/<worktree> link finds its project.
 async function loadProjects() {
   const list = await renderNav()
-  const fromUrl = decodeURIComponent(location.pathname.match(/^\/p\/([^/]+)/)?.[1] ?? '')
-  const pick = list.find((p) => p.slug === fromUrl)?.slug ?? list[0]?.slug
-  if (pick) open(pick)
+  const [, a = '', b = ''] = location.pathname.match(/^\/p\/([^/]+)(?:\/([^/]+))?/) ?? []
+  const slug = decodeURIComponent(a)
+  const wt = decodeURIComponent(b) || null
+  const owner = list.find((p) => p.slug === slug) ? null : list.find((p) => (p.worktrees ?? []).some((w) => w.name === slug))
+  if (owner) {
+    history.replaceState({}, '', pageHref(owner.slug, slug))
+    return open(owner.slug, slug)
+  }
+  const pick = list.find((p) => p.slug === slug)
+  if (pick) open(pick.slug, (pick.worktrees ?? []).some((w) => w.name === wt) ? wt : null)
+  else if (list[0]) open(list[0].slug)
 }
 
-function open(slug) {
-  Object.assign(state, { slug, taskAct: null, selected: null, fitted: false, graphKey: '', prevStatus: null, seen: new Set(), followed: null, data: null, wfStep: null })
+const pageHref = (slug, wt = null) => `/p/${encodeURIComponent(slug)}${wt ? `/${encodeURIComponent(wt)}` : ''}`
+// ?wt=<name> on every API call about the checkout being shown.
+const wtQuery = () => (state.wt ? `?wt=${encodeURIComponent(state.wt)}` : '')
+
+function open(slug, wt = null) {
+  Object.assign(state, { slug, wt, taskAct: null, selected: null, fitted: false, graphKey: '', prevStatus: null, seen: new Set(), followed: null, data: null, wfStep: null })
   $('lane').innerHTML = ''
   $('fx').innerHTML = ''
   closePops()
@@ -51,7 +66,7 @@ function open(slug) {
   document.querySelectorAll('#projects a').forEach((a) => a.setAttribute('aria-current', a.dataset.slug === slug ? 'page' : 'false'))
   state.source?.close()
   const live = $('live')
-  const src = new EventSource(`/api/projects/${encodeURIComponent(slug)}/events`)
+  const src = new EventSource(`/api/projects/${encodeURIComponent(slug)}/events${wtQuery()}`)
   state.source = src
   src.onopen = () => { live.classList.add('on'); live.querySelector('span').textContent = 'live' }
   src.onerror = () => { live.classList.remove('on'); live.querySelector('span').textContent = 'reconnecting' }
@@ -73,13 +88,18 @@ function open(slug) {
 
 window.addEventListener('popstate', () => loadProjects())
 
-// Project tabs, with a yellow dot on any project whose loop is running right now.
+// Project tabs, with a yellow dot on any project with a loop running in any of its checkouts,
+// and last night's total at the end.
 async function renderNav() {
-  const list = await fetch('/api/projects').then((r) => r.json())
+  const [list, night] = await Promise.all([
+    fetch('/api/projects').then((r) => r.json()),
+    fetch('/api/overnight').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+  ])
   const nav = $('projects')
+  const worktrees = (p) => (p.worktrees?.length ? ` · ${p.worktrees.length} worktree${p.worktrees.length === 1 ? '' : 's'}: ${p.worktrees.map((w) => w.name).join(', ')}` : '')
   nav.innerHTML = list
-    .map((p) => `<a href="/p/${encodeURIComponent(p.slug)}" data-slug="${esc(p.slug)}" aria-current="${p.slug === state.slug ? 'page' : 'false'}">${p.running ? '<i class="running" title="loop running"></i>' : ''}${esc(p.slug)} <small>${p.counts.done ?? 0}/${p.total}</small></a>`)
-    .join('')
+    .map((p) => `<a href="${pageHref(p.slug)}" data-slug="${esc(p.slug)}" title="${esc(p.root + worktrees(p))}" aria-current="${p.slug === state.slug ? 'page' : 'false'}">${p.running ? '<i class="running" title="loop running"></i>' : ''}${esc(p.slug)} <small>${p.counts.done ?? 0}/${p.total}</small></a>`)
+    .join('') + nightChip(night)
   nav.querySelectorAll('a').forEach((a) =>
     a.addEventListener('click', (e) => {
       e.preventDefault()
@@ -88,6 +108,66 @@ async function renderNav() {
     }),
   )
   return list
+}
+// The tabs' dots and the night's total move while loops run; the page itself streams.
+setInterval(() => { if (!document.hidden) renderNav().catch(() => {}) }, 60000)
+
+/* ---------- overnight ------------------------------------------------------------ */
+// How long loops ran since 22:00 last night, and how many tasks they finished: from each
+// checkout's loop log (run header to last stamped line) and its task(<id>) commits.
+
+const hm = (sec) => { const m = Math.round((sec ?? 0) / 60); return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}m` }
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+
+function nightChip(n) {
+  if (!n) return ''
+  const per = n.projects.map((p) => `${p.slug}: ran ${hm(p.ran_seconds)}, ${plural(p.tasks_done, 'task')} done`).join('\n')
+  const text = n.runs ? `ran ${hm(n.ran_seconds)} · ${plural(n.tasks_done, 'task')} done` : 'nothing ran'
+  const title = `Overnight (${n.label}): loops ran ${hm(n.ran_seconds)} in all${n.wall_seconds < n.ran_seconds ? ` (${hm(n.wall_seconds)} of clock time; some ran side by side)` : ''}, ${plural(n.runs, 'run')}, ${plural(n.tasks_done, 'task')} done by them.${n.other_tasks_done ? ` ${plural(n.other_tasks_done, 'other task')} finished outside the loops.` : ''}${per ? `\n\n${per}` : ''}`
+  return `<span class="nightchip" title="${esc(title)}"><span class="eyebrow">Overnight</span>${esc(text)}</span>`
+}
+
+function renderNight(d) {
+  const n = d.overnight
+  const el = $('night')
+  if (!n) { el.hidden = true; return }
+  el.hidden = false
+  const ran = n.runs > 0
+  const side = n.wall_seconds < n.ran_seconds ? `<div class="muted small">${hm(n.wall_seconds)} of clock time: checkouts ran side by side.</div>` : ''
+  const span = n.first_start ? `${hhmm(n.first_start)}–${n.running ? 'now' : hhmm(n.last_end)}` : ''
+  const rows = n.checkouts.length > 1 && ran
+    ? `<ul class="nightlist">${n.checkouts.map((c) => `<li><span>${c.running ? '<i class="running"></i>' : ''}${esc(c.name ?? c.branch ?? 'repo')}</span><em>${c.runs ? `${hm(c.ran_seconds)} · ${plural(c.tasks_done, 'task')}` : 'did not run'}</em></li>`).join('')}</ul>`
+    : ''
+  paint(el, `<div class="card-head"><span class="eyebrow">Overnight</span><span class="count">${esc(n.label)}</span></div>
+    ${ran
+      ? `<div class="big"><b>${hm(n.ran_seconds)}</b><span>ran · ${plural(n.tasks_done, 'task')} done</span></div>
+        <div class="muted small">${[plural(n.runs, 'run'), plural(n.iterations, 'iteration'), span].filter(Boolean).join(' · ')}${n.running ? ' · still running' : ''}</div>
+        ${side}${rows}`
+      : `<div class="muted small">No loop ran ${esc(n.label)}.</div>`}
+    ${n.other_tasks_done ? `<div class="muted small night-other">${plural(n.other_tasks_done, 'other task')} finished outside the loops.</div>` : ''}`)
+}
+
+// The project's checkouts: the repo's own folder and each worktree a loop ran in. Picking one
+// shows its graph, loop and log; the tab stays the project's.
+function renderCheckouts(d) {
+  const list = d.checkouts ?? []
+  const el = $('checkouts')
+  if (list.length < 2) { el.hidden = true; return }
+  el.hidden = false
+  const painted = paint(el, `<div class="card-head"><span class="eyebrow">Checkouts</span><span class="count">${list.length}</span></div>
+    <ul class="checkoutlist">${list.map((c) => {
+      const current = (c.name ?? null) === (state.wt ?? null)
+      const label = c.main ? (c.branch ?? 'repo') : c.name
+      const sub = [c.main ? 'the repo' : `worktree${c.branch ? ` · ${c.branch}` : ''}`, `${c.counts.done ?? 0}/${c.total}`, c.running ? 'running' : c.stop].filter(Boolean).join(' · ')
+      return `<li><button type="button" data-wt="${esc(c.name ?? '')}" aria-current="${current ? 'true' : 'false'}" title="${esc(c.root)}">${c.running ? '<i class="running" title="loop running"></i>' : ''}<b>${esc(label)}</b><span>${esc(sub)}</span></button></li>`
+    }).join('')}</ul>`)
+  if (painted) el.querySelectorAll('button[data-wt]').forEach((b) => (b.onclick = () => {
+    const wt = b.dataset.wt || null
+    if (wt === state.wt) return
+    history.pushState({}, '', pageHref(state.slug, wt))
+    open(state.slug, wt)
+  }))
 }
 
 /* ---------- render ----------------------------------------------------------- */
@@ -117,8 +197,13 @@ function render(first = false) {
   const d = state.data
   if (!d) return
   document.title = `${d.name} — net-werk`
+  // The tab counts the repo's own checkout, whichever checkout is being shown.
+  const main = (d.checkouts ?? []).find((c) => c.main)
   const navCount = document.querySelector(`#projects a[data-slug="${CSS.escape(d.name)}"] small`)
-  if (navCount) navCount.textContent = `${d.counts.done ?? 0}/${d.total}`
+  if (navCount && main) navCount.textContent = `${main.counts.done ?? 0}/${main.total}`
+  else if (navCount && !state.wt) navCount.textContent = `${d.counts.done ?? 0}/${d.total}`
+  renderCheckouts(d)
+  renderNight(d)
   renderSummary(d)
   renderPhases(d)
 
@@ -147,7 +232,8 @@ const nextAgentTask = (d) => d.tasks.filter((t) => t.ready && t.owner === 'agent
 
 function renderSummary(d) {
   $('pname').textContent = d.name
-  $('psub').textContent = `task graph · ${d.tasks.length} tasks${d.counts.dropped ? ` · ${d.counts.dropped} dropped` : ''}`
+  const where = d.checkout && !d.checkout.main ? `worktree ${d.checkout.name}${d.checkout.branch ? ` (${d.checkout.branch})` : ''}` : 'task graph'
+  $('psub').textContent = `${where} · ${d.tasks.length} tasks${d.counts.dropped ? ` · ${d.counts.dropped} dropped` : ''}`
   $('pdone').textContent = d.counts.done ?? 0
   $('ptotal').textContent = `/ ${d.total} done`
   $('pcount').textContent = `${Math.round((100 * (d.counts.done ?? 0)) / Math.max(1, d.total))}%`
@@ -264,7 +350,7 @@ document.addEventListener('click', async (e) => {
   repaintTasks()
   const decide = what === 'approve' || what === 'send-back'
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(state.slug)}/tasks/${encodeURIComponent(id)}${decide ? `/${what}` : ''}`, {
+    const res = await fetch(`/api/projects/${encodeURIComponent(state.slug)}/tasks/${encodeURIComponent(id)}${decide ? `/${what}` : ''}${wtQuery()}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
       body: JSON.stringify(decide ? { note } : { to: what === 'done' ? 'done' : 'todo', note }),
@@ -1291,6 +1377,7 @@ $('iters').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('startG
 
 async function loopAction(action, payload) {
   const slug = state.slug
+  const wt = state.wt
   pending = action
   closePops()
   renderControls(state.data)
@@ -1298,7 +1385,7 @@ async function loopAction(action, payload) {
   // If the snapshot never reflects the change, give the button back rather than hang.
   pendingTimer = setTimeout(() => { pending = null; state.data && renderControls(state.data) }, 12000)
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(slug)}/loop/${action}`, {
+    const res = await fetch(`/api/projects/${encodeURIComponent(slug)}/loop/${action}${wt ? `?wt=${encodeURIComponent(wt)}` : ''}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
       body: JSON.stringify(payload ?? {}),
@@ -1311,7 +1398,7 @@ async function loopAction(action, payload) {
     clearTimeout(pendingTimer)
     toast(`Couldn't ${action} the loop: ${err.message}`, 'error')
   }
-  if (state.data && state.slug === slug) renderControls(state.data)
+  if (state.data && state.slug === slug && state.wt === wt) renderControls(state.data)
 }
 
 $('startGo').addEventListener('click', () => {

@@ -128,6 +128,8 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 #projects a[aria-current="page"] { background: var(--surface-3); color: var(--ink); border-color: var(--line-2); }
 #projects a small { color: var(--ink-3); font-variant-numeric: tabular-nums; font-size: 12px; }
 #projects a .running { width: 7px; height: 7px; border-radius: 50%; background: var(--doing); box-shadow: 0 0 8px var(--doing-fill); }
+/* last night's total, after the project tabs */
+.nightchip { display: flex; gap: 8px; align-items: center; padding: 8px 4px 8px 8px; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
 .crumb { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; }
 .crumb strong { font-weight: 500; font-size: 14px; }
 .crumb span { font-size: 12px; color: var(--ink-3); font-weight: 300; }
@@ -169,6 +171,25 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .run .hint code { color: var(--ink-2); }
 .run[data-click] { cursor: pointer; }
 @keyframes blink { 50% { opacity: .35; } }
+
+/* a project's checkouts: the repo's own folder and the worktrees a loop ran in */
+.card[hidden] { display: none; }
+.checkoutlist, .nightlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.checkoutlist button {
+  width: 100%; text-align: left; display: grid; grid-template-columns: 7px 1fr; column-gap: 8px; align-items: center;
+  background: none; border: 1px solid transparent; border-radius: var(--radius-sm); padding: 7px 10px; color: var(--ink-2); font: inherit; cursor: pointer;
+}
+.checkoutlist button:hover { background: var(--surface-2); color: var(--ink); }
+.checkoutlist button[aria-current="true"] { background: var(--surface-3); border-color: var(--line-2); color: var(--ink); }
+.checkoutlist b { grid-column: 2; font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.checkoutlist span { grid-column: 2; font-size: 11.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.checkoutlist .running, .nightlist .running { grid-row: 1; grid-column: 1; width: 7px; height: 7px; border-radius: 50%; background: var(--doing); box-shadow: 0 0 8px var(--doing-fill); display: inline-block; }
+.nightcard .big { margin-bottom: 6px; }
+.nightlist { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.nightlist li { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--ink-2); }
+.nightlist li span { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nightlist li em { font-style: normal; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.night-other { margin-top: 6px; }
 
 .big { display: flex; align-items: baseline; gap: 6px; margin-bottom: 12px; }
 .big b { font-size: 34px; font-weight: 400; letter-spacing: -.03em; line-height: 1; font-variant-numeric: tabular-nums; }

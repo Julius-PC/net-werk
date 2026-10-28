@@ -144,7 +144,10 @@ async function main() {
     appendFileSync(join(runDir, 'events.jsonl'), JSON.stringify({ t: new Date().toISOString(), event, run: runId, ...fields }) + '\n')
 
   raw('')
-  raw(`════ ${new Date().toISOString().slice(0, 19).replace('T', ' ')} ════`)
+  // Local time, like loop.sh's header and the stamps on every line below it (it was UTC up to 0.4.0).
+  const now = new Date()
+  const p2 = (n) => String(n).padStart(2, '0')
+  raw(`════ ${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())} ${p2(now.getHours())}:${p2(now.getMinutes())}:${p2(now.getSeconds())} ════`)
   raw(`── loop: mode=workflow max=${shownMax} ──`)
   if (!simulate && !(await run('sh', ['-c', 'command -v claude'])).ok) { raw('claude CLI not found — stopping.'); process.exit(2) }
   if ((await graph('validate')).code !== 0) { raw('graph is unhappy (exit 1) — stopping so it can be fixed by hand.'); process.exit(1) }

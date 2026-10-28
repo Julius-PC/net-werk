@@ -26,7 +26,9 @@ import { execFileSync, spawn } from 'node:child_process'
 import { join, dirname, resolve, extname } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { isHarness, snapshot, signature, loopProcesses, real } from '../lib/project.mjs'
+import { isHarness, snapshot, signature, loopProcesses, real, loadGraph, loopState } from '../lib/project.mjs'
+import { groupProjects, resolveCheckout, ownerOf } from '../lib/checkouts.mjs'
+import { nightWindow, checkoutNight, projectNight, totalNight, publicNight, hm } from '../lib/overnight.mjs'
 import { writeDemo, seedHistory } from '../lib/demo.mjs'
 import { controls, startLoop, stopLoop, markTask, decideTask } from '../lib/control.mjs'
 import { frameAncestors } from '../lib/frame.mjs'
@@ -54,7 +56,8 @@ const writeRegistry = (r) => {
   writeFileSync(REGISTRY, JSON.stringify(r, null, 2) + '\n')
 }
 
-function projects() {
+// Every harness folder net-werk knows of: the registry's, and the ones discovered.
+function roots() {
   const roots = new Set(readRegistry().projects.map((p) => resolve(p)))
   for (const base of DISCOVER) {
     if (!existsSync(base)) continue
@@ -66,7 +69,13 @@ function projects() {
   return [...roots].filter(isHarness).sort()
 }
 
-const bySlug = (slug) => projects().find((p) => p.split('/').pop() === slug)
+// The projects: one per repo, with its worktrees as further checkouts (lib/checkouts.mjs). A
+// worktree registered or discovered on its own is read as a checkout of its repo, not a project.
+const projects = () => groupProjects(roots(), { procs: loopProcesses() })
+const allRoots = () => projects().flatMap((p) => p.checkouts.map((c) => c.root))
+// slug (+ worktree name) → { project, checkout }, or null.
+const find = (slug, wt = null) => resolveCheckout(projects(), slug, wt || null)
+const bySlug = (slug, wt = null) => find(slug, wt)?.checkout.root
 
 /* ---------- server --------------------------------------------------------- */
 
@@ -93,9 +102,72 @@ async function body(req) {
   try { return JSON.parse(raw || '{}') } catch { throw Object.assign(new Error('body must be JSON'), { status: 400 }) }
 }
 
-function projectSummary(root) {
-  const s = snapshot(root)
-  return { slug: s.name, root, counts: s.counts, total: s.total, running: s.runner.running }
+/* ---------- checkouts and the night ------------------------------------------ */
+
+const runningIn = (root) => !!loopProcesses()?.get(real(root))?.length
+
+// What a checkout's tab or row needs, without the git log and workflow a full snapshot reads.
+function checkoutSummary(c) {
+  const { tasks } = loadGraph(c.root)
+  const counts = { todo: 0, doing: 0, review: 0, approve: 0, done: 0, blocked: 0, dropped: 0 }
+  for (const t of tasks) counts[t.status] = (counts[t.status] ?? 0) + 1
+  const runner = loopState(c.root)
+  return {
+    name: c.name, branch: c.branch, root: c.root, main: c.main, counts, total: tasks.length - counts.dropped,
+    running: runner.running, stop: runner.stop?.title ?? null,
+    statuses: new Map(tasks.map((t) => [t.id, t.status])),
+  }
+}
+
+// Brief caches: the page's live stream and Keng's list both ask often, and the answers only move
+// when a loop does. /api/projects must not get slower for the night's figures.
+const memo = new Map()
+function cached(key, ttl, fn) {
+  const hit = memo.get(key)
+  if (hit && Date.now() - hit.at < ttl) return hit.value
+  const value = fn()
+  memo.set(key, { at: Date.now(), value })
+  if (memo.size > 500) memo.delete(memo.keys().next().value)
+  return value
+}
+
+const summaries = (project) => cached(`sum|${project.repo}|${project.checkouts.map((c) => c.root).join(',')}`, 4000,
+  () => project.checkouts.flatMap((c) => { try { return [checkoutSummary(c)] } catch { return [] } }))
+const publicSummary = ({ statuses, ...rest }) => rest
+
+// One project's night over all its checkouts. The repo's own checkout goes first, so a commit a
+// worktree's branch carries from it is counted there, not again for the worktree.
+function nightOf(project, win, sums = summaries(project)) {
+  return cached(`night|${project.repo}|${+win.since}|${Math.floor(+win.until / 15000)}`, 15000, () => {
+    const seen = new Set()
+    const parts = sums.map((c) => {
+      const night = checkoutNight(c.root, win, { running: c.running, statuses: c.statuses, skip: new Set(seen) })
+      for (const h of night.hashes) seen.add(h)
+      return { name: c.name, branch: c.branch, night }
+    })
+    return projectNight(parts, win)
+  })
+}
+
+const windowFrom = (url) => nightWindow(new Date(), { hours: url.searchParams.get('hours'), since: url.searchParams.get('since') })
+
+// /api/projects: one entry per project. slug, root, counts, total and running keep their meaning
+// (counts and total are the repo's own checkout; running is true when a loop runs in any of its
+// checkouts); worktrees and overnight are new.
+function projectSummary(project, win) {
+  const sums = summaries(project)
+  const main = sums[0]
+  return {
+    slug: project.slug, root: project.root, counts: main.counts, total: main.total,
+    running: sums.some((c) => c.running),
+    worktrees: sums.filter((c) => !c.main).map(({ name, branch, root, counts, total, running }) => ({ name, branch, root, counts, total, running })),
+    overnight: publicNight(nightOf(project, win, sums)),
+  }
+}
+
+function overnight(win) {
+  const items = projects().flatMap((p) => { try { return [{ slug: p.slug, night: nightOf(p, win) }] } catch { return [] } })
+  return { ...totalNight(items, win), by_project: items.map((i) => ({ slug: i.slug, ...publicNight(i.night) })) }
 }
 
 function serve(port, readOnly) {
@@ -111,7 +183,7 @@ function serve(port, readOnly) {
     if (act) {
       if (req.method !== 'POST' || !writeOk(req)) return json(res, 403, { error: 'forbidden' })
       if (readOnly) return json(res, 403, { error: 'this server was started with --read-only' })
-      const root = bySlug(decodeURIComponent(act[1]))
+      const root = bySlug(decodeURIComponent(act[1]), url.searchParams.get('wt'))
       if (!root) return json(res, 404, { error: 'no such project' })
       try {
         const result = act[2] === 'start' ? await startLoop(root, await body(req), CONFIG_DIR) : await stopLoop(root)
@@ -124,7 +196,7 @@ function serve(port, readOnly) {
     if (decide) {
       if (req.method !== 'POST' || !writeOk(req)) return json(res, 403, { error: 'forbidden' })
       if (readOnly) return json(res, 403, { error: 'this server was started with --read-only' })
-      const root = bySlug(decodeURIComponent(decide[1]))
+      const root = bySlug(decodeURIComponent(decide[1]), url.searchParams.get('wt'))
       if (!root) return json(res, 404, { error: 'no such project' })
       try {
         return json(res, 200, decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
@@ -136,7 +208,7 @@ function serve(port, readOnly) {
     if (mark) {
       if (req.method !== 'POST' || !writeOk(req)) return json(res, 403, { error: 'forbidden' })
       if (readOnly) return json(res, 403, { error: 'this server was started with --read-only' })
-      const root = bySlug(decodeURIComponent(mark[1]))
+      const root = bySlug(decodeURIComponent(mark[1]), url.searchParams.get('wt'))
       if (!root) return json(res, 404, { error: 'no such project' })
       try {
         return json(res, 200, markTask(root, decodeURIComponent(mark[2]), await body(req)))
@@ -147,16 +219,43 @@ function serve(port, readOnly) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method not allowed' })
 
     if (path === '/api/projects') {
-      return json(res, 200, projects().flatMap((root) => {
-        try { return [projectSummary(root)] } catch { return [] } // skip one that vanished mid-scan
-      }))
+      const win = windowFrom(url)
+      return json(res, 200, cached(`list|${url.search}|${+win.since}`, 3000, () => projects().flatMap((p) => {
+        try { return [projectSummary(p, win)] } catch { return [] } // skip one that vanished mid-scan
+      })))
+    }
+
+    if (path === '/api/overnight') {
+      const win = windowFrom(url)
+      return json(res, 200, cached(`overnight|${url.search}|${+win.since}`, 3000, () => overnight(win)))
     }
 
     const m = path.match(/^\/api\/projects\/([^/]+)(\/events)?$/)
     if (m) {
-      const root = bySlug(decodeURIComponent(m[1]))
-      if (!root) return json(res, 404, { error: 'no such project' })
-      const snap = () => ({ ...snapshot(root), controls: readOnly ? { script: false, modes: [], read_only: true } : controls(root) })
+      const found = find(decodeURIComponent(m[1]), url.searchParams.get('wt'))
+      if (!found) return json(res, 404, { error: 'no such project' })
+      const { project, checkout } = found
+      const root = checkout.root
+      // The snapshot is the checkout's own (graph, loop, log, commits, controls), named after the
+      // project, with the project's other checkouts and its night beside it.
+      const snap = () => {
+        const sums = summaries(project)
+        return {
+          ...snapshot(root),
+          name: project.slug,
+          checkout: { name: checkout.name, branch: checkout.branch, root, main: checkout.main },
+          checkouts: sums.map(publicSummary),
+          overnight: publicNight(nightOf(project, windowFrom(url), sums)),
+          controls: readOnly ? { script: false, modes: [], read_only: true } : controls(root),
+        }
+      }
+      // A loop in another checkout of the project changes the checkout list and the night, so
+      // those go into the fingerprint too; while one runs, the night moves on every minute.
+      const fingerprint = () => {
+        const others = project.checkouts.filter((c) => c.root !== root).map((c) => `${c.name}:${runningIn(c.root)}`)
+        const anyRunning = project.checkouts.some((c) => runningIn(c.root))
+        return `${signature(root)}|${others.join(',')}|${anyRunning ? Math.floor(Date.now() / 60000) : ''}`
+      }
       if (!m[2]) {
         try { return json(res, 200, snap()) } catch (err) { return json(res, 410, { error: `can't read ${root}: ${err.message}` }) }
       }
@@ -167,7 +266,7 @@ function serve(port, readOnly) {
       let timer = null
       const tick = () => {
         try {
-          const sig = signature(root)
+          const sig = fingerprint()
           if (sig !== last) {
             last = sig
             res.write(`data: ${JSON.stringify(snap())}\n\n`)
@@ -211,7 +310,10 @@ function serve(port, readOnly) {
   // Loopback only: this shows private project plans.
   server.listen(port, '127.0.0.1', () => {
     console.log(`net-werk → http://127.0.0.1:${port}`)
-    for (const p of projects()) console.log(`  · ${p}`)
+    for (const p of projects()) {
+      console.log(`  · ${p.root}`)
+      for (const c of p.checkouts.slice(1)) console.log(`      worktree ${c.name}${c.branch ? ` (${c.branch})` : ''}: ${c.root}`)
+    }
   })
 }
 
@@ -299,20 +401,26 @@ async function ensureServer(port) {
 }
 
 function register(root) {
-  if (isHarness(root) && !projects().includes(root)) {
+  if (isHarness(root) && !allRoots().includes(root)) {
     const r = readRegistry()
     r.projects.push(root)
     writeRegistry(r)
   }
 }
 
-const slugOf = (root) => root.split('/').pop()
+const slugOf = (root) => (ownerOf(root)?.parent ?? root).split('/').pop()
+// A worktree is a checkout of its repo's project: its API calls carry ?wt=<name>, its page is
+// /p/<project>/<name>.
+const wtOf = (root) => ownerOf(root)?.name ?? null
+const apiBase = (root) => `/api/projects/${encodeURIComponent(slugOf(root))}`
+const wtQuery = (root) => (wtOf(root) ? `?wt=${encodeURIComponent(wtOf(root))}` : '')
+const pagePath = (root) => `/p/${encodeURIComponent(slugOf(root))}${wtOf(root) ? `/${encodeURIComponent(wtOf(root))}` : ''}`
 
 async function openProject(root, port, noBrowser) {
   register(root)
   await ensureServer(port)
   const slug = isHarness(root) ? slugOf(root) : null
-  const url = `${base(port)}${slug ? `/p/${encodeURIComponent(slug)}` : ''}`
+  const url = `${base(port)}${slug ? pagePath(root) : ''}`
   if (!slug) console.log(`${root} has no harness/graph/ yet — opening the project list`)
   console.log(url)
   if (!noBrowser) {
@@ -329,7 +437,7 @@ async function loopCommand(action, root, port, payload = {}) {
   }
   register(root)
   await ensureServer(port)
-  const res = await fetch(`${base(port)}/api/projects/${encodeURIComponent(slugOf(root))}/loop/${action}`, {
+  const res = await fetch(`${base(port)}${apiBase(root)}/loop/${action}${wtQuery(root)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
     body: JSON.stringify(payload),
@@ -340,7 +448,7 @@ async function loopCommand(action, root, port, payload = {}) {
     process.exit(1)
   }
   console.log(action === 'start'
-    ? `▶ started: ${out.mode === 'workflow' ? `node harness/bin/workflow.mjs ${out.iterations}` : `./harness/bin/loop.sh ${out.mode} ${out.iterations}`} (pid ${out.pid}) — watch at ${base(port)}/p/${encodeURIComponent(slugOf(root))}`
+    ? `▶ started: ${out.mode === 'workflow' ? `node harness/bin/workflow.mjs ${out.iterations}` : `./harness/bin/loop.sh ${out.mode} ${out.iterations}`} (pid ${out.pid}) — watch at ${base(port)}${pagePath(root)}`
     : `■ stopped (${out.stopped} process${out.stopped === 1 ? '' : 'es'})`)
 }
 
@@ -445,7 +553,7 @@ async function taskCommand(root, id, to, note, port) {
   }
   register(root)
   await ensureServer(port)
-  const res = await fetch(`${base(port)}/api/projects/${encodeURIComponent(slugOf(root))}/tasks/${encodeURIComponent(id)}`, {
+  const res = await fetch(`${base(port)}${apiBase(root)}/tasks/${encodeURIComponent(id)}${wtQuery(root)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
     body: JSON.stringify({ to, note }),
@@ -466,7 +574,7 @@ async function decideCommand(root, id, decision, note, port) {
   }
   register(root)
   await ensureServer(port)
-  const res = await fetch(`${base(port)}/api/projects/${encodeURIComponent(slugOf(root))}/tasks/${encodeURIComponent(id)}/${decision}`, {
+  const res = await fetch(`${base(port)}${apiBase(root)}/tasks/${encodeURIComponent(id)}/${decision}${wtQuery(root)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-net-werk': '1' },
     body: JSON.stringify({ note }),
@@ -504,6 +612,10 @@ function info(root) {
     `can start: ${missing.length ? `no — missing ${missing.join(', ')}` : `yes — modes ${c.modes.join(', ')}`}`,
   ]
   if (s.problems.length) lines.push(`graph problems: ${s.problems.join('; ')}`)
+  // This checkout's night: how long its loops ran since 22:00 and what they finished.
+  const win = nightWindow()
+  const n = checkoutNight(root, win, { running: r.running, statuses: new Map(s.tasks.map((t) => [t.id, t.status])) })
+  lines.push(`overnight (${win.label}): ${n.runs ? `ran ${hm(n.ran_seconds)} in ${n.runs} run${n.runs === 1 ? '' : 's'}, ${n.tasks.length} task${n.tasks.length === 1 ? '' : 's'} done${n.tasks.length ? ` (${n.tasks.join(', ')})` : ''}` : 'no loop ran'}`)
   console.log(lines.join('\n'))
 }
 
@@ -543,7 +655,10 @@ switch (cmd) {
     break
   }
   case 'list':
-    for (const p of projects()) console.log(p)
+    for (const p of projects()) {
+      console.log(p.root)
+      for (const c of p.checkouts.slice(1)) console.log(`  worktree ${c.name}${c.branch ? ` (${c.branch})` : ''}: ${c.root}`)
+    }
     break
   case 'open':
     openProject(rootArg(), PORT, args.includes('--no-browser'))

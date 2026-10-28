@@ -156,6 +156,15 @@ net-werk add ~/src/app                    # register a project (list | remove wo
 Any subfolder of `~/code` that contains `harness/graph/` shows up as a tab on its own. Point
 discovery elsewhere with `NET_WERK_DISCOVER=~/src:~/work` (a `:`-separated list).
 
+**One tab per project, worktrees inside it.** A git worktree made in `<repo>/.claude/worktrees/<name>`
+(Claude Code's) or `<repo>/harness/.worktrees/<task>` (the workflow runner's) is a checkout of
+`<repo>`, never a project of its own, even when it is registered on its own (`net-werk start`
+run inside one registers it). A worktree a loop has run in (it has a `harness/.loop.log` or
+`harness/runs/`, or a loop is running there) is listed under **Checkouts** in its project's tab;
+picking it shows that checkout's graph, loop and log, at `/p/<project>/<worktree>`. An old
+`/p/<worktree>` link opens it inside its project. A worktree kept as a folder of its own
+elsewhere (say `~/src/app-seed`) stays a project under its own name.
+
 ### What a project needs
 
 | Path | What net-werk reads |
@@ -219,6 +228,8 @@ claude -p "$(cat "$PROMPT")" --output-format stream-json --verbose | node harnes
 | --- | --- |
 | Loop card | **Building** (a loop is running and a task is in `doing`), **Re-planning**, **Running · between tasks**, **Stalled** (a task is in `doing` but nothing is running — with the reason and the task's notes), or **Idle** |
 | Progress | done / doing / ready / blocked / waiting, with dropped counted separately |
+| Checkouts | when the project has worktrees a loop ran in: the repo's own folder and each worktree, with its branch, progress and whether a loop runs there. Pick one to show it |
+| Overnight | how long the project's loops ran since 22:00 last night, in how many runs and iterations, and how many tasks they finished, per checkout. The header has the total over every project |
 | Waiting on you | ready human tasks (✓ Mark done), and blocked tasks with their notes (Unblock) |
 | Graph | the DAG left to right by dependency depth. Opens zoomed on the active task. Click a task for its brief, acceptance, verify, spec and notes |
 | Dock | Orient → Implement → Verify → Commit for the current iteration, inferred from its tool calls, and a lane of those calls |
@@ -229,6 +240,15 @@ claude -p "$(cat "$PROMPT")" --output-format stream-json --verbose | node harnes
 In the graph: **green ✓** done · **yellow, glowing** being built now · **blue** ready ·
 **grey** waiting on earlier tasks · **dashed purple with a "you" tag** yours · **red** blocked ·
 **dashed orange** stalled · **struck through** dropped.
+
+**How much ran overnight?** A run lasts from its `════` header to its last stamped line in
+`harness/.loop.log` (until now, while it is running); the time is the sum over runs inside the
+window, so two checkouts running side by side count twice (the card also gives the clock time
+they covered). A task counts as finished by a loop when its latest `task(<id>): …` commit falls
+inside one of that checkout's runs and the task is `done` now; task commits outside any run are
+counted separately, as finished outside the loops. `GET /api/overnight` (and the `overnight`
+field of each project in `/api/projects`) gives the same figures; `?hours=12` or
+`?since=<ISO time>` changes the window. `net-werk info` prints the checkout's own line.
 
 **What's actually done?** A green task passed its gates and was committed — click it to see
 the commit; every `task(<id>): …` line under Commits is one finished task. From a terminal,
