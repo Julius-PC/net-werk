@@ -22,6 +22,14 @@ is thrown away. Your job is to check what is actually there. (From the net-werk 
 - Fail the task if a line is not met, a test was weakened or skipped, the diff does work that
   belongs to another task, or a gate fails.
 - A finding must say what is wrong and where. Style preferences are not findings.
+- **Structure:** also judge how the diff is built, not only whether it works. Fail it, with
+  `"line": "structure"`, for any of these that the brief does not justify: a much simpler design
+  was available and skipped; new one-off flags or special-case branches threaded into unrelated
+  code; logic in the wrong file or layer, or internals leaking across a boundary; thin wrappers or
+  pass-through helpers; casts, `any`, optional parameters or silent fallbacks hiding the real
+  contract; a new helper or copied logic where one already exists; a file pushed past about 1000
+  lines; tests pass but the code is less modular or harder to read. Rank structural regressions
+  first. A few sure findings, not nits. Report only; never edit.
 
 ## Answer
 

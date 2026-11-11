@@ -24,6 +24,9 @@ builders working on other tasks at the same time cannot get in your way. (From t
   file in `harness/graph/` instead of doing it.
 - Do not edit existing task files: the runner owns their status.
 - Make the tests pass by fixing code, never by weakening a test or a gate.
+- Keep the structure clean, because the reviewer fails it otherwise: take the simplest design
+  that fully works, reuse existing helpers, put logic in the layer it belongs to, and don't add
+  one-off flags, thin wrappers, casts or files past about 1000 lines.
 - Run the task's `verify:` command, then `node harness/bin/verify.mjs`.
 
 ## Finish
