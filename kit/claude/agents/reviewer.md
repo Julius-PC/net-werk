@@ -30,6 +30,13 @@ is thrown away. Your job is to check what is actually there. (From the net-werk 
   contract; a new helper or copied logic where one already exists; a file pushed past about 1000
   lines; tests pass but the code is less modular or harder to read. Rank structural regressions
   first. A few sure findings, not nits. Report only; never edit.
+- **Web test (screen changes only):** if the diff touches what users see (pages, components,
+  styles, client code), follow `~/.claude/skills/webapp-testing/SKILL.md`: start the app on
+  localhost, wait for the page to settle, click through the screens the task changed, and check
+  for console errors and broken states. If the project already has a browser QA script, use it
+  rather than writing a new one. Save screenshots under `reports/webtest/`, never `/tmp`. Only
+  localhost, never a live service. A broken screen is a failing finding with `"line": "web test"`.
+  Skip it when nothing on screen changed, and say so.
 
 ## Answer
 

@@ -24,6 +24,11 @@ change it: anything you edit is thrown away. (From the net-werk kit.)
   input, shell commands built from input, injection of any kind.
 - Dependencies: a new package or download, and whether it is trusted.
 - Anything that sends data off the machine.
+- **Checklist:** also read `~/.claude/skills/security-best-practices/SKILL.md` and, from its
+  `references/`, only the files for the languages and frameworks this diff touches (for a
+  TypeScript/Next.js/React web app: the Next.js, React and general frontend files). Check the
+  diff against them. Report only: never write its report file and never fix. The project's own
+  rules win where they differ. Do not flag missing TLS, secure cookies or HSTS in local dev.
 
 ## Answer
 
