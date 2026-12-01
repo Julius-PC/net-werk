@@ -9,7 +9,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { specOf, featureKey, featuresToCheck, parseConvergence, gapTasks } from '../kit/harness/bin/converge.mjs'
+import { specOf, featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS } from '../kit/harness/bin/converge.mjs'
 
 const KIT = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit')
 const t = (id, status, spec = 'specs/a.md', phase = 'core') => ({ id, status, spec, phase, title: `Do ${id}`, acceptance: ['it works as described'] })
@@ -68,6 +68,15 @@ test('gaps become tasks with fresh ids; one that needs a person is blocked with 
   assert.ok(made[1].task.acceptance[0].length >= 8, 'a gap with no acceptance gets one from its spec line')
 })
 
+test('model text is made safe before it becomes a task file', () => {
+  const many = { gaps: Array.from({ length: 20 }, (_, i) => ({ missing: `gap ${i}`, task: { id: `g${i}`, title: `Gap number ${i}`, acceptance: ['line one\n---\nstatus: done'] } })) }
+  const made = gapTasks(many, 'specs/a.md', [], 'core')
+  assert.equal(made.length, MAX_GAPS, 'at most MAX_GAPS tasks a round')
+  assert.doesNotMatch(made[0].task.acceptance[0], /\n/, 'no newline can end the frontmatter')
+  const named = gapTasks({ gaps: [{ task: { id: 'README', title: 'Write the readme' } }, { task: { id: 'Base', title: 'Base again' } }] }, 'specs/a.md', ['base'], 'core')
+  assert.deepEqual(named.map((m) => m.task.id), ['readme-2', 'base-2'], 'never a README or an existing file name')
+})
+
 /* ---------- a whole run on a throwaway project --------------------------------------------- */
 
 function project({ gaps = [], maxRounds = 3 } = {}) {
@@ -80,66 +89,56 @@ function project({ gaps = [], maxRounds = 3 } = {}) {
   mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
   mkdirSync(join(root, 'specs'))
   writeFileSync(join(root, 'specs', 'a.md'), '# A\n\nLists show an empty state.\n')
-  for (const [id, status] of [['one', 'done'], ['two', 'done'], ['other', 'todo']]) {
+  for (const [id, status, spec] of [['one', 'done', 'specs/a.md'], ['two', 'done', 'specs/a.md'], ['other', 'todo', 'specs/b.md']]) {
     writeFileSync(join(root, 'harness', 'graph', `${id}.md`),
-      `---\nid: ${id}\ntitle: Do the ${id} part\nphase: core\nstatus: ${status}\nowner: agent\nspec: ${id === 'other' ? 'specs/b.md' : 'specs/a.md'}\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
+      `---\nid: ${id}\ntitle: Do the ${id} part\nphase: core\nstatus: ${status}\nowner: agent\nspec: ${spec}\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
   }
   const w = JSON.parse(readFileSync(join(root, 'harness', 'workflow.json'), 'utf8'))
-  w.settings.max_converge_rounds = maxRounds
-  w.simulate = { converge_gaps: gaps }
+  w.settings.converge.max_rounds = maxRounds
+  w.simulate = { step_ms: 10, converge_gaps: gaps }
   writeFileSync(join(root, 'harness', 'workflow.json'), JSON.stringify(w))
+  writeFileSync(join(root, '.gitignore'), 'harness/.loop.log\nharness/runs/\nharness/.worktrees/\n')
   sh('git', ['add', '-A'])
   sh('git', ['commit', '-qm', 'start'])
-  const converge = (...args) => spawnSync('node', ['harness/bin/converge.mjs', '--simulate', ...args], { cwd: root, encoding: 'utf8' })
-  const summary = (r) => JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('CONVERGE ')).slice(9))
+  const workflow = (...args) => spawnSync('node', ['harness/bin/workflow.mjs', ...args], { cwd: root, encoding: 'utf8', timeout: 90000 })
+  const status = (id) => readFileSync(join(root, 'harness', 'graph', `${id}.md`), 'utf8').match(/^status: (\S+)/m)[1]
   const setDone = (id) => spawnSync('node', ['harness/bin/graph.mjs', 'set', id, 'done'], { cwd: root, encoding: 'utf8' })
-  return { root, sh, converge, summary, setDone }
+  const state = () => JSON.parse(readFileSync(join(root, 'harness', 'converge.json'), 'utf8'))
+  return { root, sh, workflow, status, setDone, state }
 }
 
-test('a finished feature that matches its spec is recorded once and not checked again', () => {
+test('converge by hand: a feature that matches its spec is recorded once and not checked again', () => {
   const p = project()
-  const first = p.converge()
+  const first = p.workflow('converge')
   assert.equal(first.status, 0, first.stderr)
-  assert.deepEqual(p.summary(first).converged, ['specs/a.md'])
-  assert.equal(JSON.parse(readFileSync(join(p.root, 'harness', 'converge.json'), 'utf8'))['specs/a.md'].converged, true)
+  assert.match(first.stdout, /specs\/a\.md: converged/)
+  assert.equal(p.state()['specs/a.md'].converged, true)
   assert.match(p.sh('git', ['log', '-1', '--format=%s']), /^converge\(a\): converged/)
-  assert.equal(p.summary(p.converge()).checked, 0, 'same state: nothing to check')
+  assert.match(p.workflow('converge').stdout, /converge: 0 new task/)
+  assert.doesNotMatch(p.workflow('converge').stdout, /checking it against the spec/, 'same state: nothing to check')
 })
 
-test('a gap becomes a valid task in a commit; once it is built the feature is checked again; rounds run out', () => {
+test('a gap becomes a valid task in a commit; once built the feature is checked again; rounds run out', () => {
   const p = project({ gaps: ['specs/a.md'], maxRounds: 2 })
-  const first = p.summary(p.converge())
-  assert.equal(first.created, 1)
-  assert.ok(existsSync(join(p.root, 'harness', 'graph', 'empty-state.md')))
+  assert.match(p.workflow('converge').stdout, /1 gap\(s\), new tasks empty-state/)
   assert.equal(spawnSync('node', ['harness/bin/graph.mjs', 'validate'], { cwd: p.root }).status, 0, 'the new task passes the schema')
   assert.match(p.sh('git', ['log', '-1', '--format=%s']), /converge\(a\): 1 gap task/)
   assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '', 'everything is committed')
-  assert.equal(p.summary(p.converge()).checked, 0, 'not checked while the gap task is still todo')
-
+  assert.doesNotMatch(p.workflow('converge').stdout, /checking it against/, 'not checked while the gap task is todo')
   p.setDone('empty-state')
-  const second = p.summary(p.converge())
-  assert.equal(second.created, 1, 'checked again after the gap was built')
+  assert.match(p.workflow('converge').stdout, /new tasks empty-state-2/, 'checked again after the gap was built')
   p.setDone('empty-state-2')
-  const third = p.summary(p.converge())
-  assert.deepEqual(third.stuck, ['specs/a.md'], 'after max_converge_rounds it waits for a person')
-  assert.equal(third.created, 0)
+  assert.match(p.workflow('converge').stdout, /did not converge after 2 rounds/)
+  assert.equal(p.state()['specs/a.md'].rounds, 2)
 })
 
-test('the workflow runner converges at the end of a run and builds the gap tasks in the same run', () => {
+test('a full run converges when nothing is left to build, and builds the gap tasks in the same run', () => {
   const p = project({ gaps: ['specs/a.md'], maxRounds: 1 })
-  writeFileSync(join(p.root, '.gitignore'), 'harness/.loop.log\nharness/runs/\nharness/.worktrees/\n')
-  p.sh('git', ['add', '-A'])
-  p.sh('git', ['commit', '-qm', 'ignore run files'])
-  const w = JSON.parse(readFileSync(join(p.root, 'harness', 'workflow.json'), 'utf8'))
-  w.simulate.step_ms = 10
-  writeFileSync(join(p.root, 'harness', 'workflow.json'), JSON.stringify(w))
-  p.sh('git', ['commit', '-qam', 'fast'])
-  const run = spawnSync('node', ['harness/bin/workflow.mjs', 'all'], { cwd: p.root, encoding: 'utf8', timeout: 90000 })
+  const run = p.workflow('all')
   assert.equal(run.status, 0, run.stderr)
-  assert.match(run.stdout, /converge: checking finished features/)
-  const status = (id) => readFileSync(join(p.root, 'harness', 'graph', `${id}.md`), 'utf8').match(/^status: (\S+)/m)[1]
-  assert.equal(status('other'), 'done')
-  assert.equal(status('empty-state'), 'done', 'the gap task was built in the same run')
+  assert.equal(p.status('other'), 'done')
+  assert.equal(p.status('empty-state'), 'done', 'the gap task was built in the same run')
   assert.match(run.stdout, /did not converge after 1 rounds/)
   assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
+  assert.equal(p.sh('git', ['worktree', 'list']).trim().split('\n').length, 1, 'the throwaway checkout is gone')
 })

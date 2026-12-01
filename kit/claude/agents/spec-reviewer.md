@@ -1,6 +1,6 @@
 ---
-name: converger
-description: Checks a whole feature against its spec once all its tasks are done, and lists what the spec asks for that nothing built. Read only; never changes code. Started by harness/bin/converge.mjs.
+name: spec-reviewer
+description: Checks a whole feature against its spec once all its tasks are done, and lists what the spec asks for that nothing built. Read only; never changes code. Started by the workflow runner's converge step.
 tools: Read, Grep, Glob, Bash
 ---
 

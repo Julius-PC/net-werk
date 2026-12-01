@@ -1,32 +1,16 @@
-#!/usr/bin/env node
-// Converge: checks a whole feature against its spec once every task for it is done.
-// (From the net-werk kit: https://github.com/Julius-PC/net-werk)
+// Converge: the pure parts of checking a whole feature against its spec once its tasks are done.
+// The workflow runner (workflow.mjs) does the running; these functions decide what to check and
+// turn a verdict into new tasks. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
 //
-//   node harness/bin/converge.mjs                  check every feature that is ready
-//   node harness/bin/converge.mjs --spec <path>    check one spec now, even if it was checked before
-//   node harness/bin/converge.mjs --simulate       no model call: every feature converges, except
-//                                                  specs listed in workflow.json simulate.converge_gaps
-//
-// Each task reviews its own acceptance lines; nothing checks that the tasks together build what
-// the spec asks for. This does. A feature is every task with the same `spec:` file (an #anchor is
-// ignored). When all its tasks are done (dropped ones left out), a fresh read-only "converger"
-// agent reads the spec and the code on the base branch, and says whether it has converged. Each
-// gap it finds becomes a new task with the same spec, so the next run builds it, and the feature
-// is checked again once those are done. A gap that needs a person's decision becomes a blocked
-// task for the board. After max_converge_rounds rounds without converging, the feature stops and
-// is reported as stuck.
-//
-// Writes harness/graph/<new tasks>.md and harness/converge.json, each round in one commit.
-// The last line printed is `CONVERGE {json}` for the workflow runner.
+// Each task is reviewed against its own acceptance lines; nothing checked that the tasks together
+// build what the spec asks for. A feature is every task with the same `spec:` file (an #anchor is
+// ignored). When all its live tasks are done, a read-only spec-reviewer agent compares the code
+// with the whole spec. Each gap becomes a new task with the same spec, so the next round builds it
+// and the feature is checked again; a gap that needs a person's decision becomes a blocked task,
+// which board_check then asks the orchestrator to put on the board. After max_rounds without
+// converging, the feature is reported as stuck.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs'
-import { join, dirname, basename } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { parseFrontmatter, serialize } from './graph.mjs'
-
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 /* ---------- pure parts (tested in net-werk's test/converge.test.mjs) ---------- */
 
@@ -74,21 +58,27 @@ export function parseConvergence(text) {
   return null
 }
 
+// Model text goes into task files: one line, no control characters, so it can't end the frontmatter.
+const flat = (s) => String(s ?? '').replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim()
+export const MAX_GAPS = 8
+
 const slug = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '')
 
-// New tasks for a verdict's gaps, with ids that don't clash with `taken`. A gap that needs a
-// person's decision is blocked with the question in its notes; the rest are ready to build.
+// New tasks for a verdict's first MAX_GAPS gaps, with ids that clash with nothing in `taken`
+// (task ids and graph file names, lower-cased) or README. A gap that needs a person's decision is
+// blocked with the question in its notes; the rest are ready to build.
 export function gapTasks(verdict, spec, taken, phase) {
-  const used = new Set(taken)
+  const used = new Set([...taken].map((x) => String(x).toLowerCase()).concat('readme'))
   const out = []
-  for (const g of verdict.gaps) {
+  for (const raw of verdict.gaps.slice(0, MAX_GAPS)) {
+    const g = { spec_line: raw.spec_line && flat(raw.spec_line), missing: raw.missing && flat(raw.missing), needs_jc: raw.needs_jc && flat(raw.needs_jc), task: raw.task }
     const t = g.task ?? {}
-    const acceptance = (Array.isArray(t.acceptance) ? t.acceptance : []).map(String).filter((a) => a.length >= 8)
+    const acceptance = (Array.isArray(t.acceptance) ? t.acceptance : []).map(flat).filter((a) => a.length >= 8).slice(0, 6)
     if (!acceptance.length) acceptance.push(`The spec line is met: ${String(g.spec_line ?? g.missing ?? 'see the brief').slice(0, 200)}`)
     let id = slug(t.id || t.title || g.missing) || 'converge-gap'
     for (let n = 2; used.has(id); n += 1) id = `${slug(t.id || t.title || g.missing).slice(0, 44)}-${n}`
     used.add(id)
-    const title = String(t.title || `Build what the spec asks: ${id}`).slice(0, 80)
+    const title = flat(t.title || `Build what the spec asks: ${id}`).slice(0, 80)
     const needs = g.needs_jc ? String(g.needs_jc) : null
     out.push({
       task: {
@@ -102,86 +92,3 @@ export function gapTasks(verdict, spec, taken, phase) {
   }
   return out
 }
-
-/* ---------- running it --------------------------------------------------------------- */
-
-const git = (...args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
-
-function loadTasks() {
-  const dir = join(ROOT, 'harness', 'graph')
-  return readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
-    .map((f) => parseFrontmatter(readFileSync(join(dir, f), 'utf8'), f).data)
-}
-
-function askConverger(spec, tasks, settings, workflow, simulate) {
-  if (simulate) {
-    const gaps = (workflow.simulate?.converge_gaps ?? []).includes(spec)
-    return gaps
-      ? '```json\n' + JSON.stringify({ converged: false, gaps: [{ spec_line: 'The empty state shows a message', missing: 'no empty state', task: { id: 'empty-state', title: 'Show a message when the list is empty', acceptance: ['An empty list shows a one-line message'] } }] }) + '\n```'
-      : '```json\n{"converged": true, "gaps": []}\n```'
-  }
-  const agent = join(ROOT, '.claude', 'agents', 'converger.md')
-  if (!existsSync(agent)) return 'no agent file .claude/agents/converger.md'
-  const base = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim()
-  const prompt = [readFileSync(agent, 'utf8').replace(/^---\n[\s\S]*?\n---\n?/, '').trim(), '', '---', '## Your assignment', '',
-    `- The spec: \`${spec}\`. Check the code on branch \`${base}\` (this checkout) against all of it.`,
-    `- The ${tasks.length} done tasks that built it, with their acceptance lines:`,
-    ...tasks.map((t) => `  - \`${t.id}\`: ${t.title}${(t.acceptance ?? []).map((a) => `\n    - ${a}`).join('')}`)].join('\n')
-  const args = ['-p', prompt, '--output-format', 'json', '--disallowedTools', 'Write,Edit,MultiEdit,NotebookEdit']
-  const model = workflow.steps?.find((s) => s.agent === 'reviewer')?.model
-  if (model) args.push('--model', model)
-  if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
-  if (settings.claude_args) args.push(...settings.claude_args)
-  const r = spawnSync('claude', args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-  try { return JSON.parse(r.stdout).result ?? r.stderr } catch { return r.stdout || r.stderr }
-}
-
-function main() {
-  const argv = process.argv.slice(2)
-  const simulate = argv.includes('--simulate')
-  const only = argv.includes('--spec') ? argv[argv.indexOf('--spec') + 1] : null
-  const workflow = JSON.parse(readFileSync(join(ROOT, 'harness', 'workflow.json'), 'utf8'))
-  const settings = workflow.settings ?? {}
-  const maxRounds = settings.max_converge_rounds ?? 3
-  const stateFile = join(ROOT, 'harness', 'converge.json')
-  const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
-  const tasks = loadTasks()
-  const specs = {}
-  for (const t of tasks) { const s = specOf(t); if (s && !(s in specs)) specs[s] = existsSync(join(ROOT, s)) ? readFileSync(join(ROOT, s), 'utf8') : null }
-
-  const { check, stuck } = featuresToCheck(tasks, specs, state, maxRounds, only)
-  const sum = { checked: 0, converged: [], created: 0, stuck, failed: [] }
-  for (const s of stuck) console.log(`» ${s}: did not converge after ${maxRounds} rounds — needs a person`)
-  for (const f of check) {
-    console.log(`» ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec`)
-    const verdict = parseConvergence(askConverger(f.spec, f.tasks, settings, workflow, simulate))
-    sum.checked += 1
-    if (!verdict) { sum.failed.push(f.spec); console.log(`✗ ${f.spec}: the converger gave no verdict; nothing changed`); continue }
-    const rec = state[f.spec] ?? { rounds: 0 }
-    const today = new Date().toISOString().slice(0, 10)
-    const files = []
-    if (verdict.converged || !verdict.gaps.length) {
-      state[f.spec] = { key: f.key, rounds: rec.rounds, converged: true, checked: today }
-      sum.converged.push(f.spec)
-      console.log(`✓ ${f.spec}: converged`)
-    } else {
-      const made = gapTasks(verdict, f.spec, tasks.map((t) => t.id), f.tasks[0]?.phase)
-      for (const { task, body } of made) {
-        const file = join('harness', 'graph', `${task.id}.md`)
-        writeFileSync(join(ROOT, file), serialize(task, body))
-        files.push(file)
-        tasks.push(task)
-      }
-      state[f.spec] = { key: f.key, rounds: rec.rounds + 1, converged: false, checked: today, gaps: made.map((m) => m.task.id) }
-      sum.created += made.length
-      console.log(`» ${f.spec}: ${made.length} gap(s), new tasks: ${made.map((m) => m.task.id).join(', ')}`)
-    }
-    writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
-    git('add', join('harness', 'converge.json'), ...files)
-    git('commit', '-qm', `converge(${basename(f.spec, '.md')}): ${verdict.converged || !files.length ? 'converged' : `${files.length} gap task(s)`}`, '--', join('harness', 'converge.json'), ...files)
-  }
-  if (!check.length && !stuck.length) console.log('» no feature is ready to converge')
-  console.log('CONVERGE ' + JSON.stringify(sum))
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()

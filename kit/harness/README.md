@@ -23,7 +23,7 @@ node harness/bin/verify.mjs           # the gates
 | `bin/verify.mjs` | the gates — add this project's tests and checks |
 | `.loop.log` | the loop's output (gitignored), tailed by net-werk |
 | `workflow.json`, `bin/workflow.mjs` | the agent workflow: every ready task at once, each in its own worktree, through research, design (UI tasks only), tests, build, gates, review and security review |
-| `bin/converge.mjs`, `converge.json` | once every task for a spec is done, a read-only `converger` agent checks the code against the whole spec; each gap becomes a new task, and the feature is checked again when those are done (up to `max_converge_rounds`). The workflow runs it at the end of every run; `node harness/bin/converge.mjs --spec specs/x.md` runs it by hand |
+| `bin/converge.mjs`, `converge.json` | converge: once every task for a spec is done, a read-only `spec-reviewer` agent checks the code against the whole spec in a throwaway checkout; each gap (at most 8 a round) becomes a new task, and the feature is checked again once those are done, up to `converge.max_rounds`. The workflow runs it whenever nothing is left to build; `node harness/bin/workflow.mjs converge --spec specs/x.md` runs it by hand |
 | `bin/approve.mjs` | merge a task waiting in `approve`, or send it back with a note |
 | `runs/` | each workflow run's events, agent logs and research notes (gitignored) |
 

@@ -74,8 +74,7 @@ export function serialize(task, body) {
       if (value.length === 0) continue
       lines.push(`${key}:`)
       for (const v of value) lines.push(`  - ${quote(v)}`)
-    } else if (typeof value === 'number' || key === 'decision') {
-      // decision stays bare ('none: <why>' too): the orchestrator's board_check.py reads the line as written.
+    } else if (typeof value === 'number') {
       lines.push(`${key}: ${value}`)
     } else {
       lines.push(`${key}: ${quote(value)}`)
