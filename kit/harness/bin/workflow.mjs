@@ -25,9 +25,9 @@
 // the run's spend limit is reached, or Claude reports a usage limit. Tasks already running
 // finish first. Nothing is pushed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, unlinkSync, realpathSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
 import { featuresToCheck, parseConvergence, gapTasks, specOf } from './converge.mjs'
 import { parseFrontmatter, serialize } from './graph.mjs'
@@ -502,6 +502,13 @@ async function main() {
         files.push(`${task.id}.md`)
         return file
       })
+      // A gap file the schema refuses would stop every later `graph next`: take the round back.
+      if (written.length && (await graph('validate')).code !== 0) {
+        for (const file of written) unlinkSync(join(ROOT, file))
+        say(`✗ converge: ${f.spec}: the gap tasks failed the graph check; none were kept`)
+        emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
+        continue
+      }
       const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
       state[f.spec] = { key: f.key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
       writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
@@ -583,6 +590,7 @@ export async function mergeBranch(id, title, branch, wt, how) {
   return { ok: true, commit: (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim() }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Real paths on both sides: macOS reaches the temp folder through /var, a link to /private/var.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => { console.error(`✗ ${err.stack ?? err.message}`); process.exit(1) })
 }

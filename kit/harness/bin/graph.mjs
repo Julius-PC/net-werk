@@ -13,9 +13,9 @@
 //                                          status 'dropped' = superseded, not done; needs --notes
 //   node harness/bin/graph.mjs mermaid       graph as a mermaid diagram
 
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, readdirSync, realpathSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const GRAPH_DIR = join(ROOT, 'harness', 'graph')
@@ -363,7 +363,9 @@ function cmdMermaid({ tasks }) {
 
 /* ---------- main ------------------------------------------------------------ */
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
+// Run as a command, not when imported (converge and the workflow runner import the parser). Real
+// paths on both sides: macOS reaches the temp folder through /var, a link to /private/var.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main()
 
 function main() {
   const [cmd, ...args] = process.argv.slice(2)

@@ -142,3 +142,9 @@ test('a full run converges when nothing is left to build, and builds the gap tas
   assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
   assert.equal(p.sh('git', ['worktree', 'list']).trim().split('\n').length, 1, 'the throwaway checkout is gone')
 })
+
+test('graph.mjs still runs as a command when called by its full path through a linked folder', () => {
+  const p = project()
+  const r = spawnSync(process.execPath, [join(p.root, 'harness', 'bin', 'graph.mjs'), 'validate'], { encoding: 'utf8' })
+  assert.match(r.stdout, /graph is valid/, 'it ran, it was not skipped as an import')
+})

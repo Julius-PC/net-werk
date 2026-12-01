@@ -75,8 +75,9 @@ export function gapTasks(verdict, spec, taken, phase) {
     const t = g.task ?? {}
     const acceptance = (Array.isArray(t.acceptance) ? t.acceptance : []).map(flat).filter((a) => a.length >= 8).slice(0, 6)
     if (!acceptance.length) acceptance.push(`The spec line is met: ${String(g.spec_line ?? g.missing ?? 'see the brief').slice(0, 200)}`)
-    let id = slug(t.id || t.title || g.missing) || 'converge-gap'
-    for (let n = 2; used.has(id); n += 1) id = `${slug(t.id || t.title || g.missing).slice(0, 44)}-${n}`
+    const stem = slug(t.id || t.title || g.missing) || 'converge-gap'
+    let id = stem
+    for (let n = 2; used.has(id); n += 1) id = `${stem.slice(0, 44)}-${n}`
     used.add(id)
     const title = flat(t.title || `Build what the spec asks: ${id}`).slice(0, 80)
     const needs = g.needs_jc ? String(g.needs_jc) : null
