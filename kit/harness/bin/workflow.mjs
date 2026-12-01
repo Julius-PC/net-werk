@@ -138,7 +138,8 @@ async function main() {
   const convergeOnly = process.argv[2] === 'converge'
   const onlySpec = process.argv.includes('--spec') ? process.argv[process.argv.indexOf('--spec') + 1] : null
   // Converge settings: off unless workflow.json says when; the spec reviewer is read-only (its name ends in reviewer).
-  const conv = { when: 'off', agent: 'spec-reviewer', max_rounds: 3, ...(settings.converge && typeof settings.converge === 'object' ? settings.converge : {}) }
+  if (settings.converge != null && (typeof settings.converge !== 'object' || Array.isArray(settings.converge))) throw new Error('workflow.json settings.converge must be an object like {"when": "on-feature-done"}')
+  const conv = { when: 'off', agent: 'spec-reviewer', max_rounds: 3, ...settings.converge }
 
   const runId = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   const runDir = join(ROOT, 'harness', 'runs', runId)
@@ -483,8 +484,12 @@ async function main() {
         ...f.tasks.map((t) => `- \`${t.id}\`: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`)].join('\n')
       const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, notePath: join(runDir, 'notes', `${id}.md`), designPath: join(runDir, 'notes', `${id}-design.md`) }
       say(`» converge: ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec`)
-      const res = await runAgent({ id: 'converge', agent: conv.agent, model: conv.model, label: 'Check the feature against its spec' }, ctx)
-      await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
+      let res
+      try {
+        res = await runAgent({ id: 'converge', agent: conv.agent, model: conv.model, label: 'Check the feature against its spec' }, ctx)
+      } finally {
+        await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
+      }
       cost += res.cost
       if (res.usage) { stopNew = 'usage'; emit('converge', { spec: f.spec, result: 'usage limit' }); break }
       const verdict = parseConvergence(res.text)
@@ -560,8 +565,9 @@ async function main() {
         .finally(() => { active.delete(id); slots.delete(`w${slot}`) }))
     }
     if (!active.size) {
-      // Nothing running: check finished features against their specs; gaps are new tasks to start.
-      if (conv.when === 'on-feature-done' && !['usage', 'spend'].includes(stopNew) && (await convergeRound()) > 0 && !stopNew) continue
+      // Nothing running and nothing stopped the run (a usage, spend or task cap ends it as before):
+      // check finished features against their specs, and start their gap tasks.
+      if (conv.when === 'on-feature-done' && !stopNew && (await convergeRound()) > 0 && !stopNew) continue
       if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
       else if (stopNew === 'spend') reason = `── reached the run's spend limit ($${settings.max_cost_usd_per_run}) ──`
       else if (stopNew === 'limit') reason = '── reached iteration cap ──'
