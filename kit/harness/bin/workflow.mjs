@@ -442,40 +442,56 @@ async function main() {
 
   /* --- the loop: start what is ready, wait for something to finish, repeat ------- */
   let reason = null
+  // The outer loop goes round again only when converge (below) made new tasks to build.
   for (;;) {
-    if (!stopNew && started >= settings.max_tasks_per_run) stopNew = 'limit'
-    if (!stopNew && cost >= (settings.max_cost_usd_per_run ?? Infinity)) stopNew = 'spend'
-    const next = JSON.parse((await graph('next', '--all')).stdout || '{}')
-    for (const id of pickTasks({ ready: next.ready ?? [], active: [...active.keys()], settings, started, stopNew })) {
-      started += 1
-      let slot = 1
-      while (slots.has(`w${slot}`)) slot += 1
-      slots.add(`w${slot}`)
-      raw('')
-      raw(`── iteration ${started}/${shownMax}: ${id} (slot w${slot}) ──`)
-      active.set(id, runTask(id, `w${slot}`)
-        .catch(async (err) => {
-          // A crash in the runner itself: the task goes back to the queue with the error in its
-          // notes, so it is not left in doing with nobody working on it.
-          say(`✗ ${id}: ${err.message}`)
-          emit('task-end', { task: id, result: 'failed', reason: clip(err.message, 200) })
-          await serial(async () => {
-            await graph('set', id, 'todo', '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
-            await run('git', ['commit', '-qm', `workflow(${id}): runner error`, '--', join('harness', 'graph', `${id}.md`)])
-          }).catch(() => {})
-          return 'failed'
-        })
-        .finally(() => { active.delete(id); slots.delete(`w${slot}`) }))
+    for (;;) {
+      if (!stopNew && started >= settings.max_tasks_per_run) stopNew = 'limit'
+      if (!stopNew && cost >= (settings.max_cost_usd_per_run ?? Infinity)) stopNew = 'spend'
+      const next = JSON.parse((await graph('next', '--all')).stdout || '{}')
+      for (const id of pickTasks({ ready: next.ready ?? [], active: [...active.keys()], settings, started, stopNew })) {
+        started += 1
+        let slot = 1
+        while (slots.has(`w${slot}`)) slot += 1
+        slots.add(`w${slot}`)
+        raw('')
+        raw(`── iteration ${started}/${shownMax}: ${id} (slot w${slot}) ──`)
+        active.set(id, runTask(id, `w${slot}`)
+          .catch(async (err) => {
+            // A crash in the runner itself: the task goes back to the queue with the error in its
+            // notes, so it is not left in doing with nobody working on it.
+            say(`✗ ${id}: ${err.message}`)
+            emit('task-end', { task: id, result: 'failed', reason: clip(err.message, 200) })
+            await serial(async () => {
+              await graph('set', id, 'todo', '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
+              await run('git', ['commit', '-qm', `workflow(${id}): runner error`, '--', join('harness', 'graph', `${id}.md`)])
+            }).catch(() => {})
+            return 'failed'
+          })
+          .finally(() => { active.delete(id); slots.delete(`w${slot}`) }))
+      }
+      if (!active.size) {
+        if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
+        else if (stopNew === 'spend') reason = `── reached the run's spend limit ($${settings.max_cost_usd_per_run}) ──`
+        else if (stopNew === 'limit') reason = '── reached iteration cap ──'
+        else if (next.done) reason = 'every task is done — stopping.'
+        else reason = 'nothing left for the agent — stopping.'
+        break
+      }
+      await Promise.race(active.values())
     }
-    if (!active.size) {
-      if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
-      else if (stopNew === 'spend') reason = `── reached the run's spend limit ($${settings.max_cost_usd_per_run}) ──`
-      else if (stopNew === 'limit') reason = '── reached iteration cap ──'
-      else if (next.done) reason = 'every task is done — stopping.'
-      else reason = 'nothing left for the agent — stopping.'
-      break
+    // Converge: a feature whose tasks are all done is checked against its whole spec; gaps become
+    // new tasks. Skipped after a usage or spend stop. Goes round again when it made tasks and the
+    // run may still start some.
+    if (settings.converge === 'on-feature-done' && !['usage', 'spend'].includes(stopNew) && existsSync(join(ROOT, 'harness', 'bin', 'converge.mjs'))) {
+      say('» converge: checking finished features against their specs')
+      const c = await run('node', ['harness/bin/converge.mjs', ...(simulate ? ['--simulate'] : [])])
+      for (const l of c.stdout.split('\n').filter((x) => x && !x.startsWith('CONVERGE '))) say(l)
+      let sum = {}
+      try { sum = JSON.parse(c.stdout.split('\n').find((l) => l.startsWith('CONVERGE '))?.slice(9) ?? '{}') } catch { /* no summary */ }
+      emit('converge', sum)
+      if (sum.created && !stopNew) continue
     }
-    await Promise.race(active.values())
+    break
   }
   raw('')
   raw(reason)

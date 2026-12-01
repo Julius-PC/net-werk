@@ -12,7 +12,9 @@
     "security": "every-task",
     "max_tasks_per_run": 12,
     "max_cost_usd_per_agent": 4,
-    "max_cost_usd_per_run": 40
+    "max_cost_usd_per_run": 40,
+    "converge": "on-feature-done",
+    "max_converge_rounds": 3
   },
   "steps": [
     {"id": "start", "kind": "start", "label": "A task is ready", "note": "Every dependency is done and the task is owned by an agent. Each ready task gets its own copy of this workflow, in its own git worktree and branch, up to max_parallel at once."},

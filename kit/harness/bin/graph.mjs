@@ -15,7 +15,7 @@
 
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const GRAPH_DIR = join(ROOT, 'harness', 'graph')
@@ -25,7 +25,7 @@ const SCHEMA = JSON.parse(readFileSync(join(ROOT, 'harness', 'schema', 'task.sch
 // A deliberately small YAML subset: scalars, inline arrays, and dash lists. If a task needs
 // more expressiveness than this, the task is too big.
 
-function parseFrontmatter(raw, file) {
+export function parseFrontmatter(raw, file) {
   const m = raw.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/)
   if (!m) throw new Error(`${file}: missing YAML frontmatter`)
   const [, head, body] = m
@@ -64,8 +64,8 @@ function parseFrontmatter(raw, file) {
 
 const unquote = (s) => s.replace(/^["'](.*)["']$/, '$1')
 
-function serialize(task, body) {
-  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'depends_on', 'spec', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'notes']
+export function serialize(task, body) {
+  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'decision', 'depends_on', 'spec', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'notes']
   const lines = ['---']
   for (const key of order) {
     const value = task[key]
@@ -74,7 +74,8 @@ function serialize(task, body) {
       if (value.length === 0) continue
       lines.push(`${key}:`)
       for (const v of value) lines.push(`  - ${quote(v)}`)
-    } else if (typeof value === 'number') {
+    } else if (typeof value === 'number' || key === 'decision') {
+      // decision stays bare ('none: <why>' too): the orchestrator's board_check.py reads the line as written.
       lines.push(`${key}: ${value}`)
     } else {
       lines.push(`${key}: ${quote(value)}`)
@@ -103,14 +104,14 @@ function validate(task, file) {
       continue
     }
     const type = Array.isArray(value) ? 'array' : typeof value === 'number' ? 'integer' : 'string'
-    if (rule.type !== type) {
-      errors.push(`field '${key}': expected ${rule.type}, got ${type}`)
+    if (![].concat(rule.type).includes(type)) {
+      errors.push(`field '${key}': expected ${[].concat(rule.type).join(' or ')}, got ${type}`)
       continue
     }
     if (rule.enum && !rule.enum.includes(value)) {
       errors.push(`field '${key}': '${value}' not in ${rule.enum.join(' | ')}`)
     }
-    if (rule.pattern && !new RegExp(rule.pattern).test(value)) {
+    if (rule.pattern && !new RegExp(rule.pattern).test(String(value))) {
       errors.push(`field '${key}': '${value}' fails ${rule.pattern}`)
     }
     if (rule.minLength && value.length < rule.minLength) {
@@ -363,27 +364,31 @@ function cmdMermaid({ tasks }) {
 
 /* ---------- main ------------------------------------------------------------ */
 
-const [cmd, ...args] = process.argv.slice(2)
-const graph = load()
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
 
-try {
-  switch (cmd) {
-    case 'validate': cmdValidate(graph); break
-    case 'next': cmdNext(graph, args.includes('--all')); break
-    case 'brief': {
-      const task = graph.byId.get(args[0])
-      if (!task) throw new Error(`no such task: ${args[0]}`)
-      console.log(brief(task, `TASK ${task.id}`))
-      break
+function main() {
+  const [cmd, ...args] = process.argv.slice(2)
+  const graph = load()
+
+  try {
+    switch (cmd) {
+      case 'validate': cmdValidate(graph); break
+      case 'next': cmdNext(graph, args.includes('--all')); break
+      case 'brief': {
+        const task = graph.byId.get(args[0])
+        if (!task) throw new Error(`no such task: ${args[0]}`)
+        console.log(brief(task, `TASK ${task.id}`))
+        break
+      }
+      case 'status': case undefined: cmdStatus(graph); break
+      case 'set': cmdSet(graph, args[0], args[1], parseFlags(args.slice(2))); break
+      case 'mermaid': cmdMermaid(graph); break
+      default:
+        console.error(`unknown command '${cmd}'. try: validate | next | brief | status | set | mermaid`)
+        process.exit(2)
     }
-    case 'status': case undefined: cmdStatus(graph); break
-    case 'set': cmdSet(graph, args[0], args[1], parseFlags(args.slice(2))); break
-    case 'mermaid': cmdMermaid(graph); break
-    default:
-      console.error(`unknown command '${cmd}'. try: validate | next | brief | status | set | mermaid`)
-      process.exit(2)
+  } catch (err) {
+    console.error(`✗ ${err.message}`)
+    process.exit(1)
   }
-} catch (err) {
-  console.error(`✗ ${err.message}`)
-  process.exit(1)
 }
