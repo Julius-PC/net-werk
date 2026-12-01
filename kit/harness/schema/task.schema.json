@@ -114,6 +114,11 @@
     "sensitive": {
       "type": "string",
       "description": "Set by the workflow runner from the security review: why a person should approve this task before it is merged."
+    },
+    "decision": {
+      "type": ["integer", "string"],
+      "pattern": "^([0-9]+|none: .+)$",
+      "description": "For a task that waits on a person (approve, blocked, or owner human and not done): the number of its row under 'Waiting on JC' on the orchestrator's board, or 'none: <why>' when it waits on something else. Checked by the orchestrator skill's board_check.py."
     }
   }
 }

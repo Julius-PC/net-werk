@@ -7,6 +7,8 @@
 //
 //   node harness/bin/workflow.mjs [max-tasks]     start a run; stops on its own
 //   node harness/bin/workflow.mjs all             no task count: runs until nothing is left for an agent
+//   node harness/bin/workflow.mjs converge [--spec specs/x.md]   only check finished features against
+//                                                their specs (see converge.mjs); --spec checks one now
 //
 // It is plain code, not an agent: it picks tasks, makes worktrees, starts each agent with
 // `claude -p`, moves task statuses, writes events, merges, and decides when to stop. Agents
@@ -23,10 +25,12 @@
 // the run's spend limit is reached, or Claude reports a usage limit. Tasks already running
 // finish first. Nothing is pushed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, unlinkSync, realpathSync } from 'node:fs'
+import { join, dirname, basename } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
+import { featuresToCheck, parseConvergence, gapTasks, specOf } from './converge.mjs'
+import { parseFrontmatter, serialize } from './graph.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -131,6 +135,11 @@ async function main() {
   if (untilDone) settings.max_tasks_per_run = Infinity
   const shownMax = untilDone ? 'all' : settings.max_tasks_per_run
   const simulate = !!workflow.simulate || process.argv.includes('--simulate')
+  const convergeOnly = process.argv[2] === 'converge'
+  const onlySpec = process.argv.includes('--spec') ? process.argv[process.argv.indexOf('--spec') + 1] : null
+  // Converge settings: off unless workflow.json says when; the spec reviewer is read-only (its name ends in reviewer).
+  if (settings.converge != null && (typeof settings.converge !== 'object' || Array.isArray(settings.converge))) throw new Error('workflow.json settings.converge must be an object like {"when": "on-feature-done"}')
+  const conv = { when: 'off', agent: 'spec-reviewer', max_rounds: 3, ...settings.converge }
 
   const runId = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   const runDir = join(ROOT, 'harness', 'runs', runId)
@@ -251,6 +260,7 @@ async function main() {
       builder: ['▸ subagent: read the code this task touches', `▸ write src/${ctx.id}.txt`, '▸ $ npm test', '▸ $ git commit'],
       reviewer: [`▸ $ git diff ${base}...HEAD`, '▸ $ npm test', '» checking each acceptance line'],
       'security-reviewer': ['▸ read CLAUDE.md', `▸ $ git diff ${base}...HEAD`, '» checking secrets, private data, access, money'],
+      'spec-reviewer': [`▸ read ${ctx.spec}`, '▸ grep for each requirement', '» checking the feature against the whole spec'],
     }[step.agent] ?? []
     for (const l of lines) { await sleep(500 + Math.random() * (sim.step_ms ?? 1500)); line(l) }
     const commit = async (file, msg) => {
@@ -269,6 +279,11 @@ async function main() {
       text = '```json\n' + JSON.stringify(fail
         ? { verdict: 'fail', findings: [{ line: 'acceptance 2', where: `src/${ctx.id}.txt:1`, problem: 'the empty case is not handled' }] }
         : { verdict: 'pass', findings: [] }) + '\n```'
+    }
+    if (step.agent === 'spec-reviewer') {
+      text = '```json\n' + JSON.stringify((sim.converge_gaps ?? []).includes(ctx.spec)
+        ? { converged: false, gaps: [{ spec_line: 'Lists show an empty state', missing: 'no empty state', task: { id: 'empty-state', title: 'Show a message when the list is empty', acceptance: ['An empty list shows a one-line message'] } }] }
+        : { converged: true, gaps: [] }) + '\n```'
     }
     if (step.agent === 'security-reviewer') {
       const sensitive = (sim.sensitive ?? []).includes(ctx.id)
@@ -440,6 +455,88 @@ async function main() {
 
   const mergeTask = (id, title, branch, wt) => serial(() => mergeBranch(id, title, branch, wt, 'Built and reviewed by the workflow'))
 
+  /* --- converge: check finished features against their whole spec (converge.mjs) ------- */
+  // Returns how many gap tasks it made. Each check runs the spec reviewer through runAgent, so its
+  // cost counts toward the run and a usage limit stops it like any other agent.
+  async function convergeRound(only = null) {
+    const dir = join(ROOT, 'harness', 'graph')
+    const files = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
+    const tasks = files.map((f) => parseFrontmatter(readFileSync(join(dir, f), 'utf8'), f).data)
+    const specs = {}
+    for (const t of tasks) {
+      const s = specOf(t)
+      if (s && !(s in specs)) specs[s] = existsSync(join(ROOT, s)) ? readFileSync(join(ROOT, s), 'utf8') : null
+    }
+    const stateFile = join(ROOT, 'harness', 'converge.json')
+    const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
+    const { check, stuck } = featuresToCheck(tasks, specs, state, conv.max_rounds, only)
+    for (const s of stuck) say(`» converge: ${s} did not converge after ${conv.max_rounds} rounds — needs a person`)
+    let made = 0
+    for (const f of check) {
+      if (stopNew === 'usage') break
+      const id = `converge-${basename(f.spec, '.md').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+      // A throwaway checkout of the base branch: the reviewer reads it and may run the tests, and
+      // anything it writes there is thrown away with it.
+      const wt = join(ROOT, 'harness', '.worktrees', id)
+      await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
+      const brief = [`TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
+        `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
+        ...f.tasks.map((t) => `- \`${t.id}\`: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`)].join('\n')
+      const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, notePath: join(runDir, 'notes', `${id}.md`), designPath: join(runDir, 'notes', `${id}-design.md`) }
+      say(`» converge: ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec`)
+      let res
+      try {
+        res = await runAgent({ id: 'converge', agent: conv.agent, model: conv.model, label: 'Check the feature against its spec' }, ctx)
+      } finally {
+        await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
+      }
+      cost += res.cost
+      if (res.usage) { stopNew = 'usage'; emit('converge', { spec: f.spec, result: 'usage limit' }); break }
+      const verdict = parseConvergence(res.text)
+      if (!verdict) {
+        say(`✗ converge: ${f.spec}: the spec reviewer gave no verdict; nothing changed`)
+        emit('converge', { spec: f.spec, result: 'no verdict', note: clip(res.text, 200), cost_usd: res.cost })
+        continue
+      }
+      const taken = [...tasks.map((t) => t.id), ...files.map((x) => x.slice(0, -3))]
+      const gaps = verdict.converged ? [] : gapTasks(verdict, f.spec, taken, f.tasks[0]?.phase)
+      const written = gaps.map(({ task, body }) => {
+        const file = join('harness', 'graph', `${task.id}.md`)
+        writeFileSync(join(ROOT, file), serialize(task, body))
+        tasks.push(task)
+        files.push(`${task.id}.md`)
+        return file
+      })
+      // A gap file the schema refuses would stop every later `graph next`: take the round back.
+      if (written.length && (await graph('validate')).code !== 0) {
+        for (const file of written) unlinkSync(join(ROOT, file))
+        say(`✗ converge: ${f.spec}: the gap tasks failed the graph check; none were kept`)
+        emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
+        continue
+      }
+      const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
+      state[f.spec] = { key: f.key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
+      writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
+      const paths = [join('harness', 'converge.json'), ...written]
+      await serial(async () => {
+        await run('git', ['add', ...paths])
+        await run('git', ['commit', '-qm', `converge(${basename(f.spec, '.md')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
+      })
+      made += gaps.length
+      emit('converge', { spec: f.spec, result: gaps.length ? 'gaps' : 'converged', gaps: gaps.map((g) => g.task.id), cost_usd: res.cost })
+      say(`» converge: ${f.spec}: ${gaps.length ? `${gaps.length} gap(s), new tasks ${gaps.map((g) => g.task.id).join(', ')}` : 'converged'}`)
+    }
+    return made
+  }
+
+  if (convergeOnly) {
+    const made = await convergeRound(onlySpec)
+    raw('')
+    raw(`converge: ${made} new task(s)`)
+    emit('run-end', { result: `converge: ${made} new task(s)`, tasks: 0, cost_usd: Math.round(cost * 100) / 100 })
+    return
+  }
+
   /* --- the loop: start what is ready, wait for something to finish, repeat ------- */
   let reason = null
   for (;;) {
@@ -468,6 +565,9 @@ async function main() {
         .finally(() => { active.delete(id); slots.delete(`w${slot}`) }))
     }
     if (!active.size) {
+      // Nothing running and nothing stopped the run (a usage, spend or task cap ends it as before):
+      // check finished features against their specs, and start their gap tasks.
+      if (conv.when === 'on-feature-done' && !stopNew && (await convergeRound()) > 0 && !stopNew) continue
       if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
       else if (stopNew === 'spend') reason = `── reached the run's spend limit ($${settings.max_cost_usd_per_run}) ──`
       else if (stopNew === 'limit') reason = '── reached iteration cap ──'
@@ -496,6 +596,7 @@ export async function mergeBranch(id, title, branch, wt, how) {
   return { ok: true, commit: (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim() }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Real paths on both sides: macOS reaches the temp folder through /var, a link to /private/var.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => { console.error(`✗ ${err.stack ?? err.message}`); process.exit(1) })
 }
