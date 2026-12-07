@@ -29,7 +29,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, ope
 import { join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
-import { featuresToCheck, parseConvergence, gapTasks, specOf } from './converge.mjs'
+import { featuresToCheck, parseConvergence, gapTasks, specOf, featureText, markBuilt } from './converge.mjs'
 import { parseFrontmatter, serialize } from './graph.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -465,7 +465,8 @@ async function main() {
     const specs = {}
     for (const t of tasks) {
       const s = specOf(t)
-      if (s && !(s in specs)) specs[s] = existsSync(join(ROOT, s)) ? readFileSync(join(ROOT, s), 'utf8') : null
+      const [file, anchor] = s ? s.split('#') : []
+      if (s && !(s in specs)) specs[s] = featureText(existsSync(join(ROOT, file)) ? readFileSync(join(ROOT, file), 'utf8') : null, anchor)
     }
     const stateFile = join(ROOT, 'harness', 'converge.json')
     const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
@@ -474,12 +475,14 @@ async function main() {
     let made = 0
     for (const f of check) {
       if (stopNew === 'usage') break
-      const id = `converge-${basename(f.spec, '.md').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+      const id = `converge-${basename(f.spec).replace('.md', '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 60).replace(/-+$/, '')
       // A throwaway checkout of the base branch: the reviewer reads it and may run the tests, and
       // anything it writes there is thrown away with it.
       const wt = join(ROOT, 'harness', '.worktrees', id)
       await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
-      const brief = [`TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
+      const brief = [f.spec.includes('#')
+        ? `TASK ${id}: check the section \`${f.spec}\` (only that heading's section) against the code on \`${base}\`. If it has a **Settled** block, check only the settled lines; its Replaced and Open lines are not requirements.`
+        : `TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
         `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
         ...f.tasks.map((t) => `- \`${t.id}\`: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`)].join('\n')
       const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, notePath: join(runDir, 'notes', `${id}.md`), designPath: join(runDir, 'notes', `${id}-design.md`) }
@@ -517,10 +520,18 @@ async function main() {
       const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
       state[f.spec] = { key: f.key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
       writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
+      // A converged sheet area: its settled lines are built, so they get their built: mark.
+      const [specFile, anchor] = f.spec.split('#')
+      if (!gaps.length && anchor && existsSync(join(ROOT, specFile))) {
+        const head = (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim()
+        const before = readFileSync(join(ROOT, specFile), 'utf8')
+        const after = markBuilt(before, anchor, head)
+        if (after !== before) { writeFileSync(join(ROOT, specFile), after); written.push(specFile) }
+      }
       const paths = [join('harness', 'converge.json'), ...written]
       await serial(async () => {
         await run('git', ['add', ...paths])
-        await run('git', ['commit', '-qm', `converge(${basename(f.spec, '.md')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
+        await run('git', ['commit', '-qm', `converge(${basename(f.spec).replace('.md', '')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
       })
       made += gaps.length
       emit('converge', { spec: f.spec, result: gaps.length ? 'gaps' : 'converged', gaps: gaps.map((g) => g.task.id), cost_usd: res.cost })

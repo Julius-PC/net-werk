@@ -9,16 +9,35 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { specOf, featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS } from '../kit/harness/bin/converge.mjs'
+import { specOf, featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS, featureText, markBuilt, slugOf } from '../kit/harness/bin/converge.mjs'
 
 const KIT = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit')
 const t = (id, status, spec = 'specs/a.md', phase = 'core') => ({ id, status, spec, phase, title: `Do ${id}`, acceptance: ['it works as described'] })
 
 /* ---------- pure parts --------------------------------------------------------------- */
 
-test('a feature is the spec file, without its anchor; tasks without a spec belong to none', () => {
-  assert.equal(specOf({ spec: 'specs/a.md#empty-state' }), 'specs/a.md')
+const SHEET = `# Current sheet\n\n## 1. Onboarding (manager: Onboarding)\n\n**Settled**\n- Account first, then the survey (row 321)\n- Survey shows the picture on the left chat: taste, needs a demo\n- Loading screen built: abc123\n\n**Replaced**\n- Pick first, account last\n\n**Open** (reviewed at specs/pivot.md:90)\n- Q-1 something\n\n## 2. Dashboard\n\n**Settled**\n- One chart\n`
+
+test('a feature is a spec file, or one section of it', () => {
+  assert.equal(specOf({ spec: 'specs/a.md' }), 'specs/a.md')
+  assert.equal(specOf({ spec: 'specs/current.md#1-onboarding-manager-onboarding' }), 'specs/current.md#1-onboarding-manager-onboarding')
   assert.equal(specOf({}), null)
+  assert.equal(slugOf('1. Onboarding (manager: Onboarding)'), '1-onboarding-manager-onboarding')
+  const section = featureText(SHEET, '1-onboarding-manager-onboarding')
+  assert.match(section, /Account first/)
+  assert.doesNotMatch(section, /One chart/, 'stops at the next heading of the same level')
+  assert.equal(featureText(SHEET, 'no-such-area'), null)
+  assert.equal(featureText(SHEET, null), SHEET)
+})
+
+test('a converged sheet area gets built: marks on its settled lines only', () => {
+  const out = markBuilt(SHEET, '1-onboarding-manager-onboarding', 'def456')
+  assert.match(out, /Account first, then the survey \(row 321\) built: def456/)
+  assert.match(out, /chat: taste, needs a demo\n/, 'a chat line is left to its manager')
+  assert.match(out, /Loading screen built: abc123\n/, 'an existing mark is kept')
+  assert.match(out, /- Pick first, account last\n/, 'replaced lines are not marked')
+  assert.match(out, /- One chart\n/, 'other areas are not touched')
+  assert.equal(markBuilt(SHEET, null, 'def456'), SHEET, 'a whole-file feature is not marked')
 })
 
 test('a feature is checked only when every live task is done', () => {
@@ -147,4 +166,21 @@ test('graph.mjs still runs as a command when called by its full path through a l
   const p = project()
   const r = spawnSync(process.execPath, [join(p.root, 'harness', 'bin', 'graph.mjs'), 'validate'], { encoding: 'utf8' })
   assert.match(r.stdout, /graph is valid/, 'it ran, it was not skipped as an import')
+})
+
+test('a converged sheet area: only that area is checked, and its settled lines are marked built in the same commit', () => {
+  const p = project()
+  writeFileSync(join(p.root, 'specs', 'current.md'), SHEET)
+  writeFileSync(join(p.root, 'harness', 'graph', 'account-first.md'),
+    '---\nid: account-first\ntitle: Account comes first\nphase: core\nstatus: done\nowner: agent\nspec: specs/current.md#1-onboarding-manager-onboarding\nacceptance:\n  - sign-up is the first screen\n---\n\nBrief.\n')
+  p.sh('git', ['add', '-A'])
+  p.sh('git', ['commit', '-qm', 'sheet'])
+  const r = p.workflow('converge')
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(r.stdout, /specs\/current\.md#1-onboarding-manager-onboarding: converged/)
+  const sheet = readFileSync(join(p.root, 'specs', 'current.md'), 'utf8')
+  assert.match(sheet, /Account first, then the survey \(row 321\) built: [0-9a-f]{7}/)
+  assert.match(sheet, /- One chart\n/)
+  assert.match(p.sh('git', ['log', '--format=%s', '--name-only', '-3']), /converge\(current#1-onboarding-manager-onboarding\): converged\n\nharness\/converge\.json\nspecs\/current\.md/)
+  assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
 })

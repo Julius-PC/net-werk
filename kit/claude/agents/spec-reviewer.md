@@ -10,6 +10,9 @@ the spec asks for?
 
 ## How
 1. Read the whole spec file named in your assignment, and the project's CLAUDE.md.
+   If your assignment names one section (`file#section`), read only that heading's section. If
+   it has a **Settled** block (a current sheet), only its settled lines are requirements: lines
+   under Replaced no longer hold and Open lines are not decided.
 2. List every requirement in it: each sentence that says what the product must do, show, refuse
    or keep. Lines signed with a name and a date are decisions and count most. Skip ideas marked
    later, out of scope or not decided.

@@ -3,8 +3,10 @@
 // turn a verdict into new tasks. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
 //
 // Each task is reviewed against its own acceptance lines; nothing checked that the tasks together
-// build what the spec asks for. A feature is every task with the same `spec:` file (an #anchor is
-// ignored). When all its live tasks are done, a read-only spec-reviewer agent compares the code
+// build what the spec asks for. A feature is every task with the same `spec:`: a file, or one
+// section of it (`specs/current.md#onboarding`, the heading's slug). In a section with a
+// "**Settled**" block, as on a current sheet, only its settled lines are checked: specs only grow,
+// so the replaced and open lines must not come back as gaps. When all its live tasks are done, a read-only spec-reviewer agent compares the code
 // with the whole spec. Each gap becomes a new task with the same spec, so the next round builds it
 // and the feature is checked again; a gap that needs a person's decision becomes a blocked task,
 // which board_check then asks the orchestrator to put on the board. After max_rounds without
@@ -14,8 +16,40 @@ import { createHash } from 'node:crypto'
 
 /* ---------- pure parts (tested in net-werk's test/converge.test.mjs) ---------- */
 
-// The spec file a task belongs to, without any #anchor; null when it has none.
-export const specOf = (task) => (task.spec ? String(task.spec).split('#')[0].trim() || null : null)
+// The feature a task belongs to: its `spec:` as written (a file, or file#section); null when none.
+export const specOf = (task) => (task.spec ? String(task.spec).trim() || null : null)
+
+// A heading's anchor, as GitHub makes it: lower case, punctuation dropped, spaces to dashes.
+export const slugOf = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-')
+
+// The text a feature is checked against: the whole file, or the section whose heading slugs to
+// the anchor (up to the next heading of the same or a higher level). null when it is not there.
+export function featureText(fileText, anchor) {
+  if (fileText == null) return null
+  if (!anchor) return fileText
+  const lines = fileText.split('\n')
+  const start = lines.findIndex((l) => /^#{1,6} /.test(l) && slugOf(l.replace(/^#+ /, '')) === anchor)
+  if (start === -1) return null
+  const level = lines[start].match(/^#+/)[0].length
+  const end = lines.findIndex((l, i) => i > start && /^#{1,6} /.test(l) && l.match(/^#+/)[0].length <= level)
+  return lines.slice(start, end === -1 ? undefined : end).join('\n')
+}
+
+// Once a feature converges, mark each bullet of its "**Settled**" block `built: <commit>`, unless
+// it already says built or is a manager chat's work (`chat:`). Returns the file text, unchanged
+// when the feature is a whole file or has no settled block.
+export function markBuilt(fileText, anchor, commit) {
+  const section = featureText(fileText, anchor)
+  if (!anchor || section == null) return fileText
+  let inSettled = false
+  const marked = section.split('\n').map((l) => {
+    if (l.startsWith('**')) inSettled = l.startsWith('**Settled')
+    else if (/^#{1,6} /.test(l)) inSettled = false
+    else if (inSettled && l.startsWith('- ') && !/\b(built|chat):/.test(l)) return `${l} built: ${commit}`
+    return l
+  }).join('\n')
+  return fileText.replace(section, marked)
+}
 
 // Same spec text and same done tasks = same state; a changed spec or a newly done task changes it.
 export function featureKey(specText, doneIds) {
