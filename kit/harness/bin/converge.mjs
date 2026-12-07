@@ -19,6 +19,12 @@ import { createHash } from 'node:crypto'
 // The feature a task belongs to: its `spec:` as written (a file, or file#section); null when none.
 export const specOf = (task) => (task.spec ? String(task.spec).trim() || null : null)
 
+// A task's spec: as { file, anchor }: anchor is null when the feature is the whole file.
+export const splitSpec = (spec) => {
+  const [file, anchor] = String(spec).split('#')
+  return { file, anchor: anchor || null }
+}
+
 // A heading's anchor, as GitHub makes it: lower case, punctuation dropped, spaces to dashes.
 export const slugOf = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-')
 
@@ -48,7 +54,7 @@ export function markBuilt(fileText, anchor, commit) {
     else if (inSettled && l.startsWith('- ') && !/\b(built|chat):/.test(l)) return `${l} built: ${commit}`
     return l
   }).join('\n')
-  return fileText.replace(section, marked)
+  return fileText.replace(section, () => marked)   // a function: spec text may hold $& or $'
 }
 
 // Same spec text and same done tasks = same state; a changed spec or a newly done task changes it.

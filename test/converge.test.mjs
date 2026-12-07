@@ -181,6 +181,35 @@ test('a converged sheet area: only that area is checked, and its settled lines a
   const sheet = readFileSync(join(p.root, 'specs', 'current.md'), 'utf8')
   assert.match(sheet, /Account first, then the survey \(row 321\) built: [0-9a-f]{7}/)
   assert.match(sheet, /- One chart\n/)
+  assert.doesNotMatch(p.workflow('converge').stdout, /checking it against the spec/, 'a marked area is not checked again')
   assert.match(p.sh('git', ['log', '--format=%s', '--name-only', '-3']), /converge\(current#1-onboarding-manager-onboarding\): converged\n\nharness\/converge\.json\nspecs\/current\.md/)
   assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
+})
+
+test('spec text with $& or $\' survives being marked built', () => {
+  const text = "# S\n\n## Area\n\n**Settled**\n- Price shows $& and $' as typed\n"
+  assert.match(markBuilt(text, 'area', 'abc1234'), /- Price shows \$& and \$' as typed built: abc1234\n/)
+})
+
+test('a spec: outside the project is never read or marked', () => {
+  const p = project()
+  const outside = join(p.root, '..', `outside-${Date.now()}.md`)
+  writeFileSync(outside, '# Out\n\n## Area\n\n**Settled**\n- A line\n')
+  writeFileSync(join(p.root, 'harness', 'graph', 'escape.md'),
+    `---\nid: escape\ntitle: Escape the repo\nphase: core\nstatus: done\nowner: agent\nspec: "../${outside.split('/').pop()}#area"\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
+  p.sh('git', ['add', '-A'])
+  p.sh('git', ['commit', '-qm', 'escape'])
+  const r = p.workflow('converge')
+  assert.equal(r.status, 0, r.stderr)
+  assert.doesNotMatch(r.stdout, /outside-.*checking/)
+  assert.equal(readFileSync(outside, 'utf8'), '# Out\n\n## Area\n\n**Settled**\n- A line\n', 'the outside file is untouched')
+})
+
+test('a spec: whose section is not there is reported, not silently skipped', () => {
+  const p = project()
+  writeFileSync(join(p.root, 'harness', 'graph', 'lost.md'),
+    '---\nid: lost\ntitle: Point at a missing area\nphase: core\nstatus: done\nowner: agent\nspec: specs/a.md#no-such-area\nacceptance:\n  - it works as described\n---\n\nBrief.\n')
+  p.sh('git', ['add', '-A'])
+  p.sh('git', ['commit', '-qm', 'lost'])
+  assert.match(p.workflow('converge').stdout, /specs\/a\.md#no-such-area: no heading matches #no-such-area/)
 })

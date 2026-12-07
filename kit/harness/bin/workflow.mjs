@@ -26,10 +26,10 @@
 // finish first. Nothing is pushed.
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, unlinkSync, realpathSync } from 'node:fs'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
-import { featuresToCheck, parseConvergence, gapTasks, specOf, featureText, markBuilt } from './converge.mjs'
+import { featuresToCheck, parseConvergence, gapTasks, specOf, splitSpec, featureKey, featureText, markBuilt } from './converge.mjs'
 import { parseFrontmatter, serialize } from './graph.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -458,6 +458,13 @@ async function main() {
   /* --- converge: check finished features against their whole spec (converge.mjs) ------- */
   // Returns how many gap tasks it made. Each check runs the spec reviewer through runAgent, so its
   // cost counts toward the run and a usage limit stops it like any other agent.
+  // A task's spec: comes from a task file, which converge itself writes from model output: only
+  // a markdown file inside the project is read, or later marked built.
+  const specPath = (file) => {
+    const p = resolve(ROOT, file)
+    return p.startsWith(ROOT + sep) && p.endsWith('.md') ? p : null
+  }
+
   async function convergeRound(only = null) {
     const dir = join(ROOT, 'harness', 'graph')
     const files = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
@@ -465,8 +472,12 @@ async function main() {
     const specs = {}
     for (const t of tasks) {
       const s = specOf(t)
-      const [file, anchor] = s ? s.split('#') : []
-      if (s && !(s in specs)) specs[s] = featureText(existsSync(join(ROOT, file)) ? readFileSync(join(ROOT, file), 'utf8') : null, anchor)
+      if (!s || s in specs) continue
+      const { file, anchor } = splitSpec(s)
+      const path = specPath(file)
+      const text = path && existsSync(path) ? readFileSync(path, 'utf8') : null
+      specs[s] = featureText(text, anchor)
+      if (text != null && specs[s] == null) say(`» converge: ${s}: no heading matches #${anchor}, so its tasks are not checked`)
     }
     const stateFile = join(ROOT, 'harness', 'converge.json')
     const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
@@ -517,20 +528,27 @@ async function main() {
         emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
         continue
       }
-      const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
-      state[f.spec] = { key: f.key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
-      writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
       // A converged sheet area: its settled lines are built, so they get their built: mark.
-      const [specFile, anchor] = f.spec.split('#')
-      if (!gaps.length && anchor && existsSync(join(ROOT, specFile))) {
+      // The key is saved for the marked text, or the next round would see a changed area and check it again.
+      let key = f.key
+      const { file: specFile, anchor } = splitSpec(f.spec)
+      const specAt = specPath(specFile)
+      if (!gaps.length && anchor && specAt && existsSync(specAt)) {
         const head = (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim()
-        const before = readFileSync(join(ROOT, specFile), 'utf8')
+        const before = readFileSync(specAt, 'utf8')
         const after = markBuilt(before, anchor, head)
-        if (after !== before) { writeFileSync(join(ROOT, specFile), after); written.push(specFile) }
+        if (after !== before) {
+          writeFileSync(specAt, after)
+          written.push(specFile)
+          key = featureKey(featureText(after, anchor), f.tasks.map((t) => t.id))
+        }
       }
+      const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
+      state[f.spec] = { key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
+      writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
       const paths = [join('harness', 'converge.json'), ...written]
       await serial(async () => {
-        await run('git', ['add', ...paths])
+        await run('git', ['add', '--', ...paths])
         await run('git', ['commit', '-qm', `converge(${basename(f.spec).replace('.md', '')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
       })
       made += gaps.length
