@@ -26,10 +26,10 @@
 // finish first. Nothing is pushed.
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, unlinkSync, realpathSync } from 'node:fs'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
-import { featuresToCheck, parseConvergence, gapTasks, specOf } from './converge.mjs'
+import { featuresToCheck, parseConvergence, gapTasks, specOf, splitSpec, featureKey, featureText, markBuilt } from './converge.mjs'
 import { parseFrontmatter, serialize } from './graph.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -458,6 +458,13 @@ async function main() {
   /* --- converge: check finished features against their whole spec (converge.mjs) ------- */
   // Returns how many gap tasks it made. Each check runs the spec reviewer through runAgent, so its
   // cost counts toward the run and a usage limit stops it like any other agent.
+  // A task's spec: comes from a task file, which converge itself writes from model output: only
+  // a markdown file inside the project is read, or later marked built.
+  const specPath = (file) => {
+    const p = resolve(ROOT, file)
+    return p.startsWith(ROOT + sep) && p.endsWith('.md') ? p : null
+  }
+
   async function convergeRound(only = null) {
     const dir = join(ROOT, 'harness', 'graph')
     const files = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
@@ -465,7 +472,12 @@ async function main() {
     const specs = {}
     for (const t of tasks) {
       const s = specOf(t)
-      if (s && !(s in specs)) specs[s] = existsSync(join(ROOT, s)) ? readFileSync(join(ROOT, s), 'utf8') : null
+      if (!s || s in specs) continue
+      const { file, anchor } = splitSpec(s)
+      const path = specPath(file)
+      const text = path && existsSync(path) ? readFileSync(path, 'utf8') : null
+      specs[s] = featureText(text, anchor)
+      if (text != null && specs[s] == null) say(`» converge: ${s}: no heading matches #${anchor}, so its tasks are not checked`)
     }
     const stateFile = join(ROOT, 'harness', 'converge.json')
     const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
@@ -474,12 +486,14 @@ async function main() {
     let made = 0
     for (const f of check) {
       if (stopNew === 'usage') break
-      const id = `converge-${basename(f.spec, '.md').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+      const id = `converge-${basename(f.spec).replace('.md', '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 60).replace(/-+$/, '')
       // A throwaway checkout of the base branch: the reviewer reads it and may run the tests, and
       // anything it writes there is thrown away with it.
       const wt = join(ROOT, 'harness', '.worktrees', id)
       await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
-      const brief = [`TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
+      const brief = [f.spec.includes('#')
+        ? `TASK ${id}: check the section \`${f.spec}\` (only that heading's section) against the code on \`${base}\`. If it has a **Settled** block, check only the settled lines; its Replaced and Open lines are not requirements.`
+        : `TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
         `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
         ...f.tasks.map((t) => `- \`${t.id}\`: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`)].join('\n')
       const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, notePath: join(runDir, 'notes', `${id}.md`), designPath: join(runDir, 'notes', `${id}-design.md`) }
@@ -514,13 +528,28 @@ async function main() {
         emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
         continue
       }
+      // A converged sheet area: its settled lines are built, so they get their built: mark.
+      // The key is saved for the marked text, or the next round would see a changed area and check it again.
+      let key = f.key
+      const { file: specFile, anchor } = splitSpec(f.spec)
+      const specAt = specPath(specFile)
+      if (!gaps.length && anchor && specAt && existsSync(specAt)) {
+        const head = (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim()
+        const before = readFileSync(specAt, 'utf8')
+        const after = markBuilt(before, anchor, head)
+        if (after !== before) {
+          writeFileSync(specAt, after)
+          written.push(specFile)
+          key = featureKey(featureText(after, anchor), f.tasks.map((t) => t.id))
+        }
+      }
       const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
-      state[f.spec] = { key: f.key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
+      state[f.spec] = { key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
       writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
       const paths = [join('harness', 'converge.json'), ...written]
       await serial(async () => {
-        await run('git', ['add', ...paths])
-        await run('git', ['commit', '-qm', `converge(${basename(f.spec, '.md')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
+        await run('git', ['add', '--', ...paths])
+        await run('git', ['commit', '-qm', `converge(${basename(f.spec).replace('.md', '')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
       })
       made += gaps.length
       emit('converge', { spec: f.spec, result: gaps.length ? 'gaps' : 'converged', gaps: gaps.map((g) => g.task.id), cost_usd: res.cost })
