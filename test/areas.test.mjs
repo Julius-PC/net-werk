@@ -37,7 +37,9 @@ test('picking an area keeps only its tasks; a file holds all of its sections', (
 test('names read short: project prefix, dashes and brackets go', () => {
   assert.equal(shortTitle('yLLM — markets, news and litigation', 'yLLM'), 'Markets, news and litigation')
   assert.equal(shortTitle('Artist data — sources, limits, and the one row they all become', 'mila'), 'Artist data')
-  assert.equal(shortTitle('Alpha: set Mila up for real use (1 – 31 December 2026)', 'mila'), 'Alpha: set Mila up for real use')
+  assert.equal(shortTitle('Alpha: set Mila up for real use (1 – 31 December 2026)', 'mila'), 'Alpha')
+  assert.equal(shortTitle('Desktop and mobile: the Streamlit UI rebuilt as one Svelte app, shipped by Tauri', 'auracare-seed'), 'Desktop and mobile', 'cut at the colon (JC, 2026-12-10)')
+  assert.equal(shortTitle('Mila: what is true now (the current sheet)', 'mila'), 'What is true now', 'the project name is not the title')
   assert.equal(shortTitle('The corpus — `mila-knowledge/`', 'mila'), 'The corpus')
   assert.equal(sectionTitle('12. Account (manager: About me and account)'), '12. Account')
   assert.equal(sectionTitle('0. Foundation: what Mila is and what finished means (orchestrator, with JC)'), '0. Foundation')
@@ -62,7 +64,7 @@ test('spec titles come from the spec files, orchestrator names from orchestrator
   const tasks = [t('a', 'specs/current.md#12-account-manager-about-me-and-account'), t('b', 'specs/current.md#4-streaming-manager-analytics-pages'), t('c', 'specs/alpha.md'), t('d', 'specs/data.md'), t('e', 'specs/gone.md')]
   const areas = specAreas(repo, tasks, { orchestrators: orch })
   assert.deepEqual(areas.files['specs/current.md'], { title: 'What is true now', owner: 'MVP3', rank: 0 })
-  assert.deepEqual(areas.files['specs/alpha.md'], { title: 'Alpha: set Mila up for real use', owner: 'Alpha', rank: 1 })
+  assert.deepEqual(areas.files['specs/alpha.md'], { title: 'Alpha', owner: 'Alpha', rank: 1 })
   assert.deepEqual(areas.files['specs/data.md'], { title: 'Artist data', owner: null, rank: null }, "another project's orchestrator does not name it")
   assert.equal(areas.files['specs/gone.md'].title, 'gone', 'a missing spec is named after its file')
   writeFileSync(join(home, 'secret.md'), '# not for the page\n')
@@ -82,7 +84,7 @@ test('spec titles come from the spec files, orchestrator names from orchestrator
 
 test('the dropdown lists everything, then owned specs in order, then the rest by size; sections under their file', () => {
   const areas = {
-    files: { 'specs/current.md': { title: 'What is true now', owner: 'MVP3', rank: 0 }, 'specs/alpha.md': { title: 'Alpha: set Mila up for real use', owner: 'Alpha', rank: 1 }, 'specs/data.md': { title: 'Artist data', owner: null, rank: null } },
+    files: { 'specs/current.md': { title: 'What is true now', owner: 'MVP3', rank: 0 }, 'specs/alpha.md': { title: 'Alpha', owner: 'Alpha', rank: 1 }, 'specs/data.md': { title: 'Artist data', owner: null, rank: null } },
     sections: { 'specs/current.md#12-account': '12. Account', 'specs/current.md#4-streaming': '4. Streaming' },
   }
   const tasks = [
@@ -95,7 +97,7 @@ test('the dropdown lists everything, then owned specs in order, then the rest by
     ['MVP3 · What is true now', 3, 0],
     ['4. Streaming', 2, 1],
     ['12. Account', 1, 1],
-    ['Alpha · set Mila up for real use', 1, 0],
+    ['Alpha', 1, 0],
     ['Artist data', 3, 0],
     ['app', 2, 0],
     ['No spec', 1, 0],
