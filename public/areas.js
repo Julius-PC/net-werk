@@ -23,8 +23,8 @@ function fileLabel(file, info) {
   const title = file ? info?.title ?? file.split('/').pop().replace(/\.md$/, '') : 'No spec'
   const own = info?.owner
   if (!own) return title
-  // "Alpha" owning "Alpha: set Mila up for real use" reads "Alpha · set Mila up for real use".
-  return `${own} · ${title.toLowerCase().startsWith(`${own.toLowerCase()}:`) ? title.slice(own.length + 1).trim() : title}`
+  // "Alpha" owning a spec titled "Alpha" reads "Alpha", not "Alpha · Alpha".
+  return title.toLowerCase() === own.toLowerCase() ? own : `${own} · ${title}`
 }
 
 // The dropdown's entries for these tasks (already narrowed by the other filters): first
