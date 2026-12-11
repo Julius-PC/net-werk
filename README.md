@@ -231,7 +231,8 @@ claude -p "$(cat "$PROMPT")" --output-format stream-json --verbose | node harnes
 | Checkouts | when the project has worktrees a loop ran in: the repo's own folder and each worktree, with its branch, progress and whether a loop runs there. Pick one to show it |
 | Overnight | how long the project's loops ran since 22:00 last night, in how many runs and iterations, and how many tasks they finished, per checkout. The header has the total over every project |
 | Waiting on you | ready human tasks (✓ Mark done), and blocked tasks with their notes (Unblock) |
-| Graph | the DAG left to right by dependency depth. Opens zoomed on the active task. Click a task for its brief, acceptance, verify, spec and notes |
+| Graph | the DAG left to right by dependency depth; tasks with no line to another shown task sit in rows below it. Opens on open tasks only (**Hide finished**, remembered per project) and zoomed on the active task. Click a task for its brief, acceptance, verify, spec and notes |
+| Area | above the graph, one entry per spec the tasks serve (from each task's `spec:`), with a section's own entry when a spec is split into sections (`spec: specs/current.md#4-streaming`). Named from each spec's `#` title; a spec an orchestrator owns is named after it too, when its entry in `~/.claude/orchestrators.json` lists it (`"specs": ["specs/current.md"]`). Remembered per project |
 | Dock | Orient → Implement → Verify → Commit for the current iteration, inferred from its tool calls, and a lane of those calls |
 | Controls | ▶ opens a popover to pick the mode and number of iterations; ■ stops a running loop after a confirm. Zoom, fit (⤢) and **Focus** (◎) |
 | Inspector | the selected task, recent commits (`task(<id>): …` commits link to their task), and the raw loop log |

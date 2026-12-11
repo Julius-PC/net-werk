@@ -51,7 +51,8 @@
         <button type="button" data-canvas="workflow" aria-pressed="false">Workflow</button>
       </div>
       <span class="graphonly" id="graphTools">
-        <label class="toggle"><input type="checkbox" id="hideDone"><span>Hide finished</span></label>
+        <select id="area" aria-label="Spec area" hidden></select>
+        <label class="toggle"><input type="checkbox" id="hideDone" checked><span>Hide finished</span></label>
         <label class="toggle"><input type="checkbox" id="onlyHuman"><span>Only mine</span></label>
         <select id="phase" aria-label="Phase"><option value="">All phases</option></select>
       </span>

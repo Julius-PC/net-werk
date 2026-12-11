@@ -259,6 +259,8 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
   background-size: 6px 6px, 6px 6px;
   background-repeat: no-repeat;
 }
+.toolbar select[hidden] { display: none; }
+#area { max-width: 340px; text-overflow: ellipsis; }
 .toggle { cursor: pointer; }
 .graphonly { display: flex; gap: 6px; align-items: center; }
 .graphonly[hidden] { display: none; }
@@ -277,6 +279,9 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .node .frame { fill: var(--surface); stroke: var(--line-2); stroke-width: 1; }
 .node .inner { fill: var(--surface-2); stroke: var(--line); }
 .node .id { font-family: var(--mono); font-size: 10px; fill: var(--ink-3); }
+/* Over the chains and over the rows of loose tasks, when the graph has both. */
+.grouplabel { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; fill: var(--ink-3); }
+.emptynote { font-size: 15px; fill: var(--ink-2); }
 .node .title { font-size: 12.5px; fill: var(--ink); }
 .node .dot { fill: var(--ink-3); }
 .node .port { fill: var(--surface-3); stroke: var(--canvas); stroke-width: 2; }

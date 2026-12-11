@@ -28,6 +28,7 @@ import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isHarness, snapshot, signature, loopProcesses, real, loadGraph, loopState } from '../lib/project.mjs'
 import { groupProjects, resolveCheckout, ownerOf } from '../lib/checkouts.mjs'
+import { specAreas, areaOf } from '../lib/areas.mjs'
 import { nightWindow, checkoutNight, projectNight, totalNight, publicNight, hm } from '../lib/overnight.mjs'
 import { writeDemo, seedHistory } from '../lib/demo.mjs'
 import { controls, startLoop, stopLoop, markTask, decideTask } from '../lib/control.mjs'
@@ -240,8 +241,11 @@ function serve(port, readOnly) {
       // project, with the project's other checkouts and its night beside it.
       const snap = () => {
         const sums = summaries(project)
+        const s = snapshot(root)
         return {
-          ...snapshot(root),
+          ...s,
+          tasks: s.tasks.map((t) => ({ ...t, area: areaOf(t) })),
+          areas: specAreas(root, s.tasks),
           name: project.slug,
           checkout: { name: checkout.name, branch: checkout.branch, root, main: checkout.main },
           checkouts: sums.map(publicSummary),
