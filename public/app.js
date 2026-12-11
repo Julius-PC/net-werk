@@ -5,6 +5,8 @@
 //    animations are not restarted by every log line;
 //  - the FLOW (iteration stepper, activity lane, floating actions) updates on every event.
 
+import { layout as layoutTasks, areaOptions, inArea } from './areas.js'
+
 const $ = (id) => document.getElementById(id)
 const svgNS = 'http://www.w3.org/2000/svg'
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -32,6 +34,7 @@ const state = {
   taskAct: null, // { id, act: 'done' | 'unblock' | 'approve' | 'send-back', note, busy } while a task action is being confirmed
   canvas: 'graph', // 'graph' | 'workflow': which view the canvas shows
   wfStep: null, // the step picked in the workflow view
+  area: '', // the spec area picked in the area dropdown ('' is everything)
 }
 
 /* ---------- projects & routing ---------------------------------------------- */
@@ -58,6 +61,7 @@ const pageHref = (slug, wt = null) => `/p/${encodeURIComponent(slug)}${wt ? `/${
 const wtQuery = () => (state.wt ? `?wt=${encodeURIComponent(state.wt)}` : '')
 
 function open(slug, wt = null) {
+  restoreView(slug)
   Object.assign(state, { slug, wt, taskAct: null, selected: null, fitted: false, graphKey: '', prevStatus: null, seen: new Set(), followed: null, data: null, wfStep: null })
   $('lane').innerHTML = ''
   $('fx').innerHTML = ''
@@ -206,9 +210,10 @@ function render(first = false) {
   renderNight(d)
   renderSummary(d)
   renderPhases(d)
+  renderAreas(d)
 
   const insts = (wf(d)?.instances ?? []).map((i) => [i.task, i.state, i.step, i.agent, i.attempt])
-  const key = JSON.stringify([d.tasks.map((t) => [t.id, statusOf(t), t.notes ?? '']), insts, running(d), replanning(d), $('hideDone').checked, $('onlyHuman').checked, $('phase').value, state.selected])
+  const key = JSON.stringify([d.tasks.map((t) => [t.id, statusOf(t), t.notes ?? '']), insts, running(d), replanning(d), $('hideDone').checked, $('onlyHuman').checked, $('phase').value, state.area, state.selected])
   if (key !== state.graphKey) {
     renderGraph(d, first)
     state.graphKey = key
@@ -443,65 +448,45 @@ function renderPhases(d) {
   sel.innerHTML = '<option value="">All phases</option>' + phases.map((p) => `<option ${p === current ? 'selected' : ''}>${esc(p)}</option>`).join('')
 }
 
-/* ---------- graph layout ----------------------------------------------------- */
-
-function layout(tasks) {
-  const byId = new Map(tasks.map((t) => [t.id, t]))
-  const depth = new Map()
-  const depthOf = (t, seen = new Set()) => {
-    if (depth.has(t.id)) return depth.get(t.id)
-    if (seen.has(t.id)) return 0
-    seen.add(t.id)
-    const deps = t.depends_on.map((id) => byId.get(id)).filter(Boolean)
-    const dd = deps.length ? 1 + Math.max(...deps.map((x) => depthOf(x, seen))) : 0
-    depth.set(t.id, dd)
-    return dd
-  }
-  tasks.forEach((t) => depthOf(t))
-
-  const cols = []
-  for (const t of tasks) (cols[depth.get(t.id)] ??= []).push(t)
-  const phaseOrder = [...new Set(tasks.map((t) => t.phase))]
-  cols.forEach((c) => c.sort((a, b) => phaseOrder.indexOf(a.phase) - phaseOrder.indexOf(b.phase) || a.priority - b.priority || a.id.localeCompare(b.id)))
-
-  const children = new Map(tasks.map((t) => [t.id, []]))
-  for (const t of tasks) for (const dep of t.depends_on) children.get(dep)?.push(t.id)
-
-  const idx = new Map()
-  const reindex = () => cols.forEach((c) => c?.forEach((t, i) => idx.set(t.id, i)))
-  reindex()
-  const bary = (ids) => (ids.length ? ids.reduce((a, id) => a + (idx.get(id) ?? 0), 0) / ids.length : null)
-  for (let pass = 0; pass < 6; pass++) {
-    const forward = pass % 2 === 0
-    const order = forward ? cols.map((_, i) => i) : cols.map((_, i) => cols.length - 1 - i)
-    for (const ci of order) {
-      const col = cols[ci]
-      if (!col) continue
-      const key = new Map(col.map((t) => {
-        const ids = forward ? t.depends_on.filter((x) => byId.has(x)) : children.get(t.id)
-        return [t.id, bary(ids) ?? idx.get(t.id)]
-      }))
-      col.sort((a, b) => key.get(a.id) - key.get(b.id))
-      reindex()
-    }
-  }
-
-  const tallest = Math.max(1, ...cols.map((c) => c?.length ?? 0))
-  const pos = new Map()
-  cols.forEach((col, ci) => {
-    if (!col) return
-    const offset = ((tallest - col.length) * (NODE_H + ROW_GAP)) / 2
-    col.forEach((t, ri) => pos.set(t.id, { x: ci * (NODE_W + COL_GAP), y: offset + ri * (NODE_H + ROW_GAP) }))
-  })
-  return { pos, width: cols.length * (NODE_W + COL_GAP) - COL_GAP, height: tallest * (NODE_H + ROW_GAP) - ROW_GAP, children }
+// The area dropdown: every spec the shown tasks serve, with how many each holds. It is hidden
+// when there is nothing to split (one spec or none).
+function renderAreas(d) {
+  const sel = $('area')
+  const opts = areaOptions(filteredTasks(d), d.areas, state.area)
+  const all = $('hideDone').checked ? 'Everything open' : 'Everything'
+  const html = opts.map((o) => `<option value="${esc(o.value)}"${o.value === state.area ? ' selected' : ''}>${o.depth ? '\u2003' : ''}${esc(o.value ? o.label : all)} · ${o.count}</option>`).join('')
+  sel.hidden = opts.length <= 2 && !state.area
+  if (sel.dataset.html === html) return
+  sel.dataset.html = html
+  sel.innerHTML = html
+  sel.value = state.area
 }
 
-function visibleTasks(d) {
+// What the graph shows is remembered per project: finished tasks hidden or not, and the area.
+const viewKey = (slug) => `net-werk:view:${slug}`
+function restoreView(slug) {
+  let saved = {}
+  try { saved = JSON.parse(localStorage.getItem(viewKey(slug)) ?? '{}') ?? {} } catch {}
+  $('hideDone').checked = saved.hideDone ?? true
+  state.area = typeof saved.area === 'string' ? saved.area : ''
+}
+function saveView() {
+  try { localStorage.setItem(viewKey(state.slug), JSON.stringify({ hideDone: $('hideDone').checked, area: state.area })) } catch {}
+}
+
+/* ---------- graph layout ----------------------------------------------------- */
+
+const layout = (tasks) => layoutTasks(tasks, { W: NODE_W, H: NODE_H, COL_GAP, ROW_GAP })
+
+// The other filters, then the area: the area dropdown counts what the other filters leave.
+function filteredTasks(d) {
   const hideDone = $('hideDone').checked
   const onlyHuman = $('onlyHuman').checked
   const phase = $('phase').value
   return d.tasks.filter((t) => (!hideDone || (t.status !== 'done' && t.status !== 'dropped')) && (!onlyHuman || t.owner === 'human') && (!phase || t.phase === phase))
 }
+
+const visibleTasks = (d) => filteredTasks(d).filter((t) => inArea(t, state.area))
 
 function related(id, tasks, children) {
   const byId = new Map(tasks.map((t) => [t.id, t]))
@@ -516,7 +501,7 @@ function related(id, tasks, children) {
 function renderGraph(d, first) {
   const svg = $('graph')
   const tasks = visibleTasks(d)
-  const { pos, width, height, children } = layout(tasks)
+  const { pos, width, height, children, labels } = layout(tasks)
   state.pos = pos
   const focus = state.selected && pos.has(state.selected) ? related(state.selected, tasks, children) : null
   const byId = new Map(d.tasks.map((t) => [t.id, t]))
@@ -614,7 +599,27 @@ function renderGraph(d, first) {
       <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="var(--dot)"></circle></pattern>
       <filter id="glow" x="-30%" y="-60%" width="160%" height="220%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="var(--doing)" flood-opacity=".35"></feDropShadow></filter>
     </defs><rect x="-20000" y="-20000" width="40000" height="40000" fill="url(#dots)"></rect>`
-  svg.append(edges, nodes)
+  const heads = document.createElementNS(svgNS, 'g')
+  // Nothing shown is still an answer: say why, in the middle of the empty canvas.
+  if (!tasks.length && d.tasks.length) {
+    const onlyHideDone = $('hideDone').checked && !$('onlyHuman').checked && !$('phase').value && !state.area
+    const text = document.createElementNS(svgNS, 'text')
+    text.setAttribute('class', 'emptynote')
+    text.setAttribute('x', 215)
+    text.setAttribute('y', 100)
+    text.setAttribute('text-anchor', 'middle')
+    text.textContent = onlyHideDone ? 'Nothing open: every task is done or dropped. Untick Hide finished to see them.' : 'No task matches these filters.'
+    heads.append(text)
+  }
+  for (const l of labels) {
+    const text = document.createElementNS(svgNS, 'text')
+    text.setAttribute('class', 'grouplabel')
+    text.setAttribute('x', l.x)
+    text.setAttribute('y', l.y)
+    text.textContent = l.text
+    heads.append(text)
+  }
+  svg.append(heads, edges, nodes)
   // Extra room below for the dock that floats over the bottom of the canvas.
   state.bounds = { x: -60, y: -80, w: Math.max(width, 400) + 150, h: Math.max(height, 200) + 280 }
   if (first) state.openFocus = true
@@ -1215,7 +1220,13 @@ function tipFor(key) {
 
 /* ---------- controls --------------------------------------------------------- */
 
-for (const id of ['hideDone', 'onlyHuman', 'phase']) $(id).addEventListener('change', () => { state.fitted = false; state.graphKey = ''; render() })
+for (const id of ['hideDone', 'onlyHuman', 'phase', 'area']) $(id).addEventListener('change', () => {
+  if (id === 'area') state.area = $('area').value
+  if (id === 'hideDone' || id === 'area') saveView()
+  state.fitted = false
+  state.graphKey = ''
+  render()
+})
 $('fit').addEventListener('click', () => { setFocus(false); fit() })
 const zoomBy = (k) => {
   setFocus(false)
