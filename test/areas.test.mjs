@@ -155,3 +155,17 @@ test('the page opens on open tasks, with an area dropdown', () => {
   assert.match(html, /<select id="area"/)
   assert.match(readFileSync(join(PUBLIC, 'app.js'), 'utf8'), /saved\.hideDone \?\? true/, 'a project never seen opens on open tasks')
 })
+
+// In Keng's narrow frame the toolbar squeezed its controls until the labels broke and overlapped
+// (JC 2026-12-11). It wraps instead, and the loop / iter / head box steps below it.
+test('the toolbar wraps in a narrow canvas instead of squeezing its controls', () => {
+  const css = readFileSync(join(PUBLIC, 'style.css'), 'utf8')
+  const bar = css.match(/^\.toolbar \{([^}]*)\}/m)?.[1] ?? ''
+  assert.match(bar, /flex-wrap: wrap/, 'it wraps at every width, not only on phones')
+  assert.match(bar, /right: 12px/, 'it stops at the canvas edge')
+  assert.match(bar, /pointer-events: none/, 'its empty part lets clicks reach the graph')
+  assert.match(css, /\.toolbar > \* \{[^}]*pointer-events: auto/, 'its controls still take clicks')
+  assert.match(css, /\.toggle span \{ white-space: nowrap; \}/, 'labels stay on one line')
+  const app = readFileSync(join(PUBLIC, 'app.js'), 'utf8')
+  assert.match(app, /new ResizeObserver\(placeStats\)\.observe\(document\.querySelector\('\.toolbar'\)\)/, 'the box moves when the toolbar wraps')
+})

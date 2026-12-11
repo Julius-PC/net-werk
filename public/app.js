@@ -999,7 +999,24 @@ function renderStats(d) {
   ]
   if (d.problems.length) rows.push(['graph', `${d.problems.length} problem(s)`])
   $('stats').innerHTML = rows.map(([k, v]) => `<div>${k}: <b>${esc(v)}</b></div>`).join('')
+  placeStats()
 }
+
+// The loop / iter / head box sits top right. When the toolbar reaches it (a narrow canvas, or
+// Keng's frame, where the toolbar wraps), it moves down below the toolbar instead.
+function placeStats() {
+  const stats = $('stats')
+  const bar = document.querySelector('.toolbar')
+  stats.style.top = ''
+  const box = stats.getBoundingClientRect()
+  if (!box.width) return
+  const hit = [...bar.querySelectorAll('button, select, .toggle span')].some((c) => {
+    const r = c.getBoundingClientRect()
+    return r.width > 0 && r.right > box.left && r.top < box.bottom
+  })
+  if (hit) stats.style.top = `${bar.offsetTop + bar.offsetHeight + 8}px`
+}
+new ResizeObserver(placeStats).observe(document.querySelector('.toolbar'))
 
 function renderCommits(d) {
   $('commits').innerHTML = d.commits
