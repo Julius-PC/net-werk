@@ -1,28 +1,31 @@
 // Splitting the graph by spec area, and laying out what is left. Pure functions, no DOM: the page
-// imports them, and so do the server (lib/areas.mjs) and the tests.
+// imports them, and so do the tests.
 //
-// A task's `spec:` names a spec file, or one section of it: `specs/current.md#4-streaming`.
-// The area dropdown lists each spec file, and under a file with several sections, each section.
-
-export const specFile = (spec) => (typeof spec === 'string' ? spec.match(/^\s*([^#\s]+?)(?=[#\s:]|$)/)?.[1] ?? '' : '')
-export const specSection = (spec) => {
-  const m = typeof spec === 'string' ? spec.match(/^\s*([^#\s]+?)#(\S+)/) : null
-  return m ? `${m[1]}#${m[2]}` : ''
-}
+// A task's `spec:` names a spec file, or one section of it: `specs/current.md#4-streaming`. The
+// server reads it into `task.area` = { file, section } (lib/areas.mjs). The area dropdown lists
+// each spec file, and under a file with several sections, each section.
 
 const FILE = 'f:'
 const SECTION = 's:'
+const areaKey = (t) => t.area ?? { file: '', section: null }
 
 // Is a task in the area picked in the dropdown ('' is everything)?
 export function inArea(task, value) {
-  if (!value) return true
-  if (value.startsWith(FILE)) return specFile(task.spec) === value.slice(FILE.length)
-  if (value.startsWith(SECTION)) return specSection(task.spec) === value.slice(SECTION.length)
+  if (value.startsWith(FILE)) return areaKey(task).file === value.slice(FILE.length)
+  if (value.startsWith(SECTION)) return areaKey(task).section === value.slice(SECTION.length)
   return true
 }
 
-const prettyAnchor = (a) => a.replace(/-/g, ' ').replace(/^(\d+) /, '$1. ').replace(/^./, (c) => c.toUpperCase())
-const lead = (s) => { const n = s.match(/^(\d+)/); return n ? Number(n[1]) : Infinity }
+const prettyAnchor = (a) => a.replace(/-/g, ' ').replace(/^(\d+) /, '$1. ').replace(/\p{L}/u, (c) => c.toUpperCase())
+const lead = (key) => { const n = key.split('#')[1].match(/^(\d+)/); return n ? Number(n[1]) : Infinity }
+
+function fileLabel(file, info) {
+  const title = file ? info?.title ?? file.split('/').pop().replace(/\.md$/, '') : 'No spec'
+  const own = info?.owner
+  if (!own) return title
+  // "Alpha" owning "Alpha: set Mila up for real use" reads "Alpha · set Mila up for real use".
+  return `${own} · ${title.toLowerCase().startsWith(`${own.toLowerCase()}:`) ? title.slice(own.length + 1).trim() : title}`
+}
 
 // The dropdown's entries for these tasks (already narrowed by the other filters): first
 // everything, then the specs an orchestrator owns, in orchestrators.json's order, then the rest
@@ -33,31 +36,30 @@ export function areaOptions(tasks, areas = {}, keep = '') {
   const sections = areas.sections ?? {}
   const byFile = new Map()
   for (const t of tasks) {
-    const f = specFile(t.spec)
-    if (!byFile.has(f)) byFile.set(f, { count: 0, sections: new Map() })
-    const g = byFile.get(f)
+    const { file, section } = areaKey(t)
+    const g = byFile.get(file) ?? { count: 0, sections: new Map() }
+    byFile.set(file, g)
     g.count++
-    const s = specSection(t.spec)
-    g.sections.set(s, (g.sections.get(s) ?? 0) + 1)
+    if (section) g.sections.set(section, (g.sections.get(section) ?? 0) + 1)
   }
-  const keptFile = keep.startsWith(FILE) ? keep.slice(FILE.length) : keep.startsWith(SECTION) ? specFile(keep.slice(SECTION.length)) : null
-  if (keptFile !== null && !byFile.has(keptFile)) byFile.set(keptFile, { count: 0, sections: new Map() })
-  if (keep.startsWith(SECTION) && !byFile.get(keptFile).sections.has(keep.slice(SECTION.length))) byFile.get(keptFile).sections.set(keep.slice(SECTION.length), 0)
-
   const rank = (f) => files[f]?.rank ?? Infinity
   const order = [...byFile.keys()].sort((a, b) => rank(a) - rank(b) || byFile.get(b).count - byFile.get(a).count || a.localeCompare(b))
   const out = [{ value: '', label: 'Everything', count: tasks.length, depth: 0 }]
   for (const f of order) {
-    const info = files[f]
-    const title = f ? info?.title ?? f.split('/').pop().replace(/\.md$/, '') : 'No spec'
-    // "Alpha" owning "Alpha: set Mila up for real use" reads "Alpha · set Mila up for real use".
-    const own = info?.owner
-    const label = own ? `${own} · ${title.toLowerCase().startsWith(`${own.toLowerCase()}:`) ? title.slice(own.length + 1).trim() : title}` : title
-    out.push({ value: FILE + f, label, count: byFile.get(f).count, depth: 0 })
-    const secs = [...byFile.get(f).sections.keys()].filter(Boolean)
-    if (secs.length < 2 && !(keep.startsWith(SECTION) && keptFile === f)) continue
-    secs.sort((a, b) => lead(a.split('#')[1]) - lead(b.split('#')[1]) || byFile.get(f).sections.get(b) - byFile.get(f).sections.get(a) || a.localeCompare(b))
-    for (const s of secs) out.push({ value: SECTION + s, label: sections[s] ?? prettyAnchor(s.split('#')[1]), count: byFile.get(f).sections.get(s), depth: 1 })
+    const g = byFile.get(f)
+    out.push({ value: FILE + f, label: fileLabel(f, files[f]), count: g.count, depth: 0 })
+    if (g.sections.size < 2) continue
+    const secs = [...g.sections.keys()].sort((a, b) => lead(a) - lead(b) || g.sections.get(b) - g.sections.get(a) || a.localeCompare(b))
+    for (const sec of secs) out.push({ value: SECTION + sec, label: sections[sec] ?? prettyAnchor(sec.split('#')[1]), count: g.sections.get(sec), depth: 1 })
+  }
+  // The area picked holds nothing now (another filter emptied it): it stays, with a count of 0,
+  // so the dropdown still says what is picked.
+  if (keep && !out.some((o) => o.value === keep)) {
+    if (keep.startsWith(FILE)) out.push({ value: keep, label: fileLabel(keep.slice(FILE.length), files[keep.slice(FILE.length)]), count: 0, depth: 0 })
+    else if (keep.startsWith(SECTION)) {
+      const sec = keep.slice(SECTION.length)
+      out.push({ value: keep, label: sections[sec] ?? prettyAnchor(sec.split('#')[1] ?? sec), count: 0, depth: 0 })
+    }
   }
   return out
 }
@@ -76,8 +78,8 @@ export function layout(tasks, { W, H, COL_GAP, ROW_GAP, GRID_GAP = 24 }) {
   const byId = new Map(tasks.map((t) => [t.id, t]))
   const children = new Map(tasks.map((t) => [t.id, []]))
   for (const t of tasks) for (const dep of t.depends_on) children.get(dep)?.push(t.id)
-  const linked = tasks.filter((t) => t.depends_on.some((d) => byId.has(d)) || children.get(t.id).length)
-  const loose = tasks.filter((t) => !t.depends_on.some((d) => byId.has(d)) && !children.get(t.id).length)
+  const linked = [], loose = []
+  for (const t of tasks) (t.depends_on.some((d) => byId.has(d)) || children.get(t.id).length ? linked : loose).push(t)
 
   const chains = columns(linked, byId, children, { W, H, COL_GAP, ROW_GAP })
   const pos = chains.pos

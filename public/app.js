@@ -488,6 +488,13 @@ function filteredTasks(d) {
 
 const visibleTasks = (d) => filteredTasks(d).filter((t) => inArea(t, state.area))
 
+// Nothing shown is still an answer: why, for the middle of the empty canvas (null when not empty).
+function emptyNote(d, shown) {
+  if (shown.length || !d.tasks.length) return null
+  const onlyHideDone = !$('onlyHuman').checked && !$('phase').value && !state.area
+  return onlyHideDone ? 'Nothing open: every task is done or dropped. Untick Hide finished to see them.' : 'No task matches these filters.'
+}
+
 function related(id, tasks, children) {
   const byId = new Map(tasks.map((t) => [t.id, t]))
   const set = new Set([id])
@@ -600,22 +607,14 @@ function renderGraph(d, first) {
       <filter id="glow" x="-30%" y="-60%" width="160%" height="220%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="var(--doing)" flood-opacity=".35"></feDropShadow></filter>
     </defs><rect x="-20000" y="-20000" width="40000" height="40000" fill="url(#dots)"></rect>`
   const heads = document.createElementNS(svgNS, 'g')
-  // Nothing shown is still an answer: say why, in the middle of the empty canvas.
-  if (!tasks.length && d.tasks.length) {
-    const onlyHideDone = $('hideDone').checked && !$('onlyHuman').checked && !$('phase').value && !state.area
-    const text = document.createElementNS(svgNS, 'text')
-    text.setAttribute('class', 'emptynote')
-    text.setAttribute('x', 215)
-    text.setAttribute('y', 100)
-    text.setAttribute('text-anchor', 'middle')
-    text.textContent = onlyHideDone ? 'Nothing open: every task is done or dropped. Untick Hide finished to see them.' : 'No task matches these filters.'
-    heads.append(text)
-  }
+  const note = emptyNote(d, tasks)
+  if (note) labels.push({ x: 215, y: 100, text: note, cls: 'emptynote', anchor: 'middle' })
   for (const l of labels) {
     const text = document.createElementNS(svgNS, 'text')
-    text.setAttribute('class', 'grouplabel')
+    text.setAttribute('class', l.cls ?? 'grouplabel')
     text.setAttribute('x', l.x)
     text.setAttribute('y', l.y)
+    if (l.anchor) text.setAttribute('text-anchor', l.anchor)
     text.textContent = l.text
     heads.append(text)
   }
@@ -1220,13 +1219,11 @@ function tipFor(key) {
 
 /* ---------- controls --------------------------------------------------------- */
 
-for (const id of ['hideDone', 'onlyHuman', 'phase', 'area']) $(id).addEventListener('change', () => {
-  if (id === 'area') state.area = $('area').value
-  if (id === 'hideDone' || id === 'area') saveView()
-  state.fitted = false
-  state.graphKey = ''
-  render()
-})
+const refilter = () => { state.fitted = false; state.graphKey = ''; render() }
+for (const id of ['onlyHuman', 'phase']) $(id).addEventListener('change', refilter)
+// These two are remembered per project.
+$('hideDone').addEventListener('change', () => { saveView(); refilter() })
+$('area').addEventListener('change', () => { state.area = $('area').value; saveView(); refilter() })
 $('fit').addEventListener('click', () => { setFocus(false); fit() })
 const zoomBy = (k) => {
   setFocus(false)
