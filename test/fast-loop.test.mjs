@@ -1,0 +1,189 @@
+// The fast harness loop: the expensive work happens once, not once per task.
+//
+//   Rule 1  research and design once per feature, before its first task, not per task
+//   Rule 3  the checks once per task; the reviewer reads that result and runs no gates
+//   Rule 4  a reviewer of its own only for a sensitive (plus the security reviewer) or big task;
+//           the rest are reviewed with their feature at converge
+//
+// (Rule 2 is in test-rules.test.mjs; the batch's one full run and the other harness fixes are in
+// harness-merge.test.mjs, packages.test.mjs and affected-tests.test.mjs.)
+//
+//   node --test test/fast-loop.test.mjs
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { kitRepo, task, KIT } from './kit-repo.mjs'
+import { fakeClaude } from './fake-claude.mjs'
+import { reviewNeeded, featureOf, agentArgs, CHECK_COMMANDS, stepApplies } from '../kit/harness/bin/workflow.mjs'
+
+const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
+const settings = WORKFLOW.settings
+const events = (root) => {
+  const dirs = readdirSync(join(root, 'harness', 'runs')).sort()
+  return dirs.flatMap((d) => readFileSync(join(root, 'harness', 'runs', d, 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)))
+}
+
+/* ---------- the step lists ---------------------------------------------------------------- */
+
+test('per task: one builder, the checks once, a reviewer and a security reviewer only when needed, then the queue', () => {
+  assert.deepEqual(WORKFLOW.steps.map((s) => s.id), ['start', 'build', 'checks', 'review', 'security', 'sensitive', 'approve', 'merge', 'end'])
+  const agents = WORKFLOW.steps.filter((s) => s.kind === 'agent')
+  assert.deepEqual(agents.map((s) => s.agent), ['builder', 'reviewer', 'security-reviewer'])
+  assert.deepEqual(agents.filter((s) => !s.only_if).map((s) => s.agent), ['builder'], 'only the builder runs for every task')
+  assert.equal(WORKFLOW.steps.filter((s) => s.kind === 'script' && /verify\.mjs/.test(s.run ?? '')).length, 1, 'one step runs the gates')
+  for (const s of [...WORKFLOW.steps, ...WORKFLOW.feature_steps].filter((x) => x.kind === 'agent')) {
+    assert.ok(readFileSync(join(KIT, 'claude', 'agents', `${s.agent}.md`), 'utf8').includes(`name: ${s.agent}`), s.agent)
+  }
+})
+
+test('rule 1: research and design are feature steps, never task steps', () => {
+  assert.deepEqual(WORKFLOW.feature_steps.map((s) => s.agent), ['researcher', 'designer'])
+  assert.ok(!WORKFLOW.steps.some((s) => ['researcher', 'designer', 'test-writer'].includes(s.agent)))
+  assert.deepEqual(featureOf({ spec: 'specs/app.md#Sign in' }), { spec: 'specs/app.md#Sign in', slug: 'app-sign-in' })
+  assert.equal(featureOf({}), null, 'a task with no spec: has no feature notes')
+})
+
+/* ---------- rule 4: who gets a reviewer ------------------------------------------------------ */
+
+test('rule 4: a small task that touches nothing sensitive gets no reviewer of its own', () => {
+  const r = reviewNeeded({ changed: ['src/list.ts', 'src/list.test.ts'], added: '+export const list = []', lines: 40, settings })
+  assert.equal(r.reviewed, 'feature')
+  assert.ok(!stepApplies(WORKFLOW.steps.find((s) => s.id === 'review'), 'core', r))
+  assert.ok(!stepApplies(WORKFLOW.steps.find((s) => s.id === 'security'), 'core', r))
+  assert.match(r.why, /reviewed with its feature at converge/)
+})
+
+test('rule 4: sign-in, personal data, money and keys get the reviewer and the security reviewer, by path or by an added line', () => {
+  const sensitive = [
+    { changed: ['src/auth/session.ts'] },
+    { changed: ['app/api/login/route.ts'] },
+    { changed: ['src/billing.ts'] },
+    { changed: ['src/profile.ts'], added: '+  const dateOfBirth = form.get("date_of_birth")' },
+    { changed: ['src/client.ts'], added: '+const key = process.env.SOUNDCHARTS_API_KEY' },
+    { changed: ['src/pay.ts'], added: '+await stripe.refunds.create({ charge })' },
+    { changed: ['.env.example'] },
+  ]
+  for (const c of sensitive) {
+    const r = reviewNeeded({ added: '', lines: 10, settings, ...c })
+    assert.ok(r.sensitive, JSON.stringify(c))
+    assert.ok(stepApplies(WORKFLOW.steps.find((s) => s.id === 'review'), 'core', r), `reviewer for ${JSON.stringify(c)}`)
+    assert.ok(stepApplies(WORKFLOW.steps.find((s) => s.id === 'security'), 'core', r), `security reviewer for ${JSON.stringify(c)}`)
+  }
+  assert.ok(!reviewNeeded({ changed: ['src/keyboard.ts', 'src/monkey.ts'], lines: 5, settings }).sensitive, 'a word inside another is not a match')
+})
+
+test('rule 4: a big task gets a reviewer but not the security reviewer; so does one the planner marked', () => {
+  const big = reviewNeeded({ changed: ['src/a.ts'], lines: 401, settings })
+  assert.equal(big.reviewed, 'task')
+  assert.ok(stepApplies(WORKFLOW.steps.find((s) => s.id === 'review'), 'core', big))
+  assert.ok(!stepApplies(WORKFLOW.steps.find((s) => s.id === 'security'), 'core', big))
+  assert.equal(reviewNeeded({ changed: Array.from({ length: 13 }, (_, i) => `src/f${i}.ts`), lines: 30, settings }).reviewed, 'task', 'many files')
+  assert.equal(reviewNeeded({ changed: ['harness/graph/a.md', 'package-lock.json'], lines: 5, settings }).reviewed, 'feature', 'task files and lockfiles do not count')
+  assert.equal(reviewNeeded({ task: { review: 'task' }, changed: ['src/a.ts'], lines: 3, settings }).reviewed, 'task')
+  assert.equal(reviewNeeded({ changed: ['src/a.ts'], lines: 3, settings: { ...settings, review: 'every-task' } }).reviewed, 'task', 'a project may keep a reviewer for every task')
+})
+
+/* ---------- rule 3: the reviewer reads the checks and runs none --------------------------------- */
+
+test('rule 3: a reviewer may not run the gates, the tests or the build; a builder may', () => {
+  const args = (agent) => agentArgs({ agent, model: 'claude-opus-5-5' }, settings)
+  for (const agent of ['reviewer', 'security-reviewer']) {
+    const a = args(agent)
+    for (const c of CHECK_COMMANDS) assert.ok(a.includes(`Bash(${c}:*)`), `${agent} may not run ${c}`)
+    assert.ok(a.includes('Write') && a.includes('Edit'), `${agent} cannot write`)
+  }
+  assert.ok(!args('builder').includes('--disallowedTools'))
+  assert.doesNotMatch(readFileSync(join(KIT, 'claude', 'agents', 'reviewer.md'), 'utf8'), /Run the task's `verify:` command and `node harness\/bin\/verify\.mjs` yourself/)
+})
+
+/* ---------- the whole loop through a stand-in claude ---------------------------------------------- */
+
+// Two features: specs/list.md (two tasks, one of them screen work) and specs/account.md (one task
+// that turns out sensitive). The tests run through a counting stand-in, so every gate run is seen.
+function loopRepo() {
+  const r = kitRepo({
+    'specs/list.md': '# List\n\nThe list shows every item.\n',
+    'specs/account.md': '# Account\n\nPeople sign in with a link.\n',
+    'harness/graph/list-data.md': task('list-data', { spec: 'specs/list.md' }),
+    'harness/graph/list-screen.md': task('list-screen', { spec: 'specs/list.md', phase: 'ui', deps: [] }),
+    'harness/graph/sign-in.md': task('sign-in', { spec: 'specs/account.md' }),
+    'count.mjs': "import { appendFileSync } from 'node:fs'\nimport { spawnSync } from 'node:child_process'\n" +
+      "appendFileSync(process.env.RUNS_LOG, JSON.stringify({ cwd: process.cwd().split('/').slice(-2).join('/'), args: process.argv.slice(2), timeLimits: process.env.HARNESS_TIME_LIMITS === '1' }) + '\\n')\n" +
+      "const files = process.argv.slice(2).filter((a) => a !== 'full')\n" +
+      "process.exit(files.length ? spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' }).status : 0)\n",
+  }, {
+    workflow: (w) => { w.settings.tests = { run: 'node count.mjs', full: 'node count.mjs full' }; return w },
+  })
+  return r
+}
+
+test('the loop end to end: notes once per feature, checks once per task, reviewers only where needed, one batch run, one feature review', () => {
+  const r = loopRepo()
+  const fake = fakeClaude({ sensitive: ['sign-in'] })
+  const runsLog = join(r.root, 'runs.log')
+  writeFileSync(runsLog, '')
+  const run = r.node(['harness/bin/workflow.mjs', '10'], { env: { ...fake.env, RUNS_LOG: runsLog }, timeout: 180000 })
+  assert.equal(run.status, 0, run.stdout + run.stderr)
+  assert.equal(r.status('list-data'), 'done', run.stdout)
+  assert.equal(r.status('list-screen'), 'done', run.stdout)
+  assert.equal(r.status('sign-in'), 'done', run.stdout)
+  const calls = fake.calls()
+  const by = (role) => calls.filter((c) => c.role === role)
+
+  // Rule 1: the researcher ran once per feature (twice in all), the designer once (only list has screen work).
+  assert.equal(by('researcher').length, 2, JSON.stringify(by('researcher').map((c) => c.task)))
+  assert.deepEqual(by('designer').map((c) => c.task), ['feature-list'])
+  assert.equal(readFileSync(join(r.root, 'harness', 'features', 'list', 'research.md'), 'utf8'), 'research: use the platform API')
+  assert.equal(readFileSync(join(r.root, 'harness', 'features', 'list', 'design.md'), 'utf8'), 'design: two columns')
+  assert.ok(!existsSync(join(r.root, 'harness', 'features', 'account', 'design.md')), 'no design note for a feature without screen work')
+  assert.match(r.sh('git', ['log', '--format=%s']), /feature\(list\): research and design note\(s\)/, 'the notes are committed on main')
+  const builders = by('builder')
+  assert.deepEqual(builders.map((c) => c.task).sort(), ['list-data', 'list-screen', 'sign-in'], 'one builder per task, and no other per-task agent unless needed')
+  assert.deepEqual(builders.find((c) => c.task === 'list-screen').notes, ['research', 'design'], 'each builder is pointed at its feature\'s notes')
+  const ev = events(r.root)
+  assert.deepEqual(ev.filter((e) => e.event === 'feature-step-end').map((e) => `${e.slug}/${e.step}:${e.result}`).sort(), ['account/research:done', 'list/design:done', 'list/research:done'])
+  assert.ok(!ev.some((e) => e.event === 'step-start' && ['research', 'design', 'tests'].includes(e.step)), 'no per-task research, design or test-writing step')
+
+  // Rule 3: the tests ran once per task (affected only, no [time-limit] tests), and once for the
+  // batch (the whole suite with them); no reviewer ran any, and each read the checks result.
+  const runs = readFileSync(runsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  const perTask = runs.filter((x) => x.cwd.startsWith('.worktrees/') && !x.cwd.includes('batch-'))
+  assert.deepEqual(perTask.map((x) => x.cwd.split('/')[1]).sort(), ['list-data', 'list-screen', 'sign-in'], `one checks run per task: ${JSON.stringify(runs)}`)
+  assert.ok(perTask.every((x) => !x.timeLimits && x.args[0] !== 'full'), 'a task runs its affected tests, without [time-limit] tests')
+  const batches = runs.filter((x) => x.cwd.includes('batch-'))
+  assert.ok(batches.length >= 1 && batches.every((x) => x.timeLimits && x.args[0] === 'full'), 'each batch runs the whole suite once, with the [time-limit] tests')
+  assert.equal(batches.length, ev.filter((e) => e.event === 'batch-start').length, 'one full run per batch')
+  for (const c of [...by('reviewer'), ...by('security-reviewer')]) {
+    assert.ok(c.args.includes('Bash(node harness/bin/verify.mjs:*)'), 'the reviewer may not run the gates')
+    assert.ok(c.checks && readFileSync(c.checks, 'utf8').includes('checks, attempt 1: pass'), 'the reviewer is pointed at the checks result')
+  }
+
+  // Rule 4: only the sensitive task had a reviewer and a security reviewer; the list tasks were
+  // reviewed once, with their feature, at converge.
+  assert.deepEqual(by('reviewer').map((c) => c.task), ['sign-in'])
+  assert.deepEqual(by('security-reviewer').map((c) => c.task), ['sign-in'])
+  const listReview = by('spec-reviewer').find((c) => c.task === 'converge-list')
+  assert.ok(listReview, 'the list feature was checked at converge')
+  assert.deepEqual(listReview.unreviewed.sort(), ['list-data', 'list-screen'], 'and its two small tasks were reviewed there')
+  assert.deepEqual(by('spec-reviewer').find((c) => c.task === 'converge-account').unreviewed, [], 'a task with its own reviewer is not reviewed again')
+  assert.match(readFileSync(join(r.root, 'harness', 'graph', 'list-data.md'), 'utf8'), /reviewed: feature/)
+  assert.match(readFileSync(join(r.root, 'harness', 'graph', 'sign-in.md'), 'utf8'), /reviewed: task/)
+})
+
+test('rule 1: a feature\'s notes are written once, not again for its next task in a later run', () => {
+  const r = kitRepo({
+    'specs/list.md': '# List\n',
+    'harness/graph/one.md': task('one', { spec: 'specs/list.md' }),
+    'harness/graph/two.md': task('two', { spec: 'specs/list.md', deps: ['one'] }),
+  }, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
+  const first = r.node(['harness/bin/workflow.mjs', '1'])
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(r.status('one'), 'done')
+  const second = r.node(['harness/bin/workflow.mjs', '1'])
+  assert.equal(second.status, 0, second.stderr)
+  assert.equal(r.status('two'), 'done')
+  const ev = events(r.root)
+  assert.equal(ev.filter((e) => e.event === 'feature-step-start' && e.step === 'research').length, 1, 'researched once for both tasks, across two runs')
+})
