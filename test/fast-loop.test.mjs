@@ -133,6 +133,43 @@ test('a branch that changes what a check runs waits for a person: package script
   assert.equal((await triaged({}, { 'package.json': pkg(), 'vitest.config.ts': 'export default {}\n' })).harness, null, 'so is the task that starts the package')
 })
 
+test('starting a package excuses only setup files that are new: one that was there already still waits for a person', async () => {
+  // A second package file in the folder must not unlock the setup the first one had.
+  const node = { 'package.json': pkg(), 'vitest.config.ts': 'export default {}\n' }
+  const opened = { 'pyproject.toml': '[project]\nname = "x"\n', 'vitest.config.ts': 'export default { test: { exclude: ["**"] } }\n' }
+  assert.equal((await triaged(node, opened)).harness, 'vitest.config.ts')
+  const python = { 'pytest.ini': '[pytest]\n', 'src/app.py': 'x = 1\n', 'src/test_app.py': 'def test_x(): pass\n' }
+  assert.equal((await triaged(python, { 'pyproject.toml': '[project]\nname = "x"\n', 'pytest.ini': '[pytest]\naddopts = --deselect src/test_app.py\n' })).harness, 'pytest.ini')
+})
+
+test('a Python branch that changes what pytest or the linters run waits for a person; a new dependency does not', async () => {
+  const toml = (deps = '', more = '') => `[project]\nname = "app"\ndependencies = [${deps}]\n\n[tool.pytest.ini_options]\ntestpaths = ["tests"]\n${more}`
+  const base = { 'pyproject.toml': toml(), 'src/app.py': 'x = 1\n', 'tests/test_app.py': 'def test_x(): pass\n' }
+  assert.equal((await triaged(base, { 'pyproject.toml': toml('', 'addopts = "--deselect tests/test_app.py"\n') })).harness, 'pyproject.toml')
+  assert.equal((await triaged(base, { 'pyproject.toml': toml('', '\n[tool.ruff]\nexclude = ["src"]\n') })).harness, 'pyproject.toml')
+  assert.equal((await triaged(base, { 'pyproject.toml': `tool.mypy.ignore_errors = true\n${toml()}` })).harness, 'pyproject.toml', 'written as a dotted key')
+  assert.equal((await triaged(base, { 'pyproject.toml': toml('\n  "httpx>=0.28",\n  "rich[jupyter]",\n') })).harness, null, 'a new dependency is ordinary work')
+  assert.equal((await triaged(base, { 'pyproject.toml': `${toml()}\n[dependency-groups]\ndev = ["pytest"]\n\n[tool.uv]\npackage = false\n` })).harness, null)
+  // A conftest.py runs for every test below it, so a new one can skip tests that were there.
+  assert.equal((await triaged(base, { 'tests/conftest.py': 'collect_ignore = ["test_app.py"]\n' })).harness, 'tests/conftest.py')
+  assert.equal((await triaged(base, { 'tests/new/conftest.py': 'x = 1\n', 'tests/new/test_new.py': 'def test_n(): pass\n' })).harness, null, 'one beside new tests only is fine')
+  // Where there was Python before, a first pyproject.toml is not the start of a package.
+  const { 'pyproject.toml': _, ...bare } = base
+  assert.equal((await triaged(bare, { 'pyproject.toml': toml('', 'addopts = "--deselect tests/test_app.py"\n') })).harness, 'pyproject.toml')
+  assert.equal((await triaged({}, { ...base, 'tests/conftest.py': 'x = 1\n' })).harness, null, 'the task that starts the package writes its setup')
+})
+
+test('the setup files of other common tools count too', async () => {
+  for (const f of ['src/setupTests.ts', 'vitest-setup.ts', 'cypress.config.ts', 'karma.conf.js', 'ava.config.js', 'bunfig.toml', 'setup.cfg', 'mypy.ini', 'ruff.toml', '.ruff.toml', 'makefile']) {
+    assert.equal((await triaged({ 'package.json': pkg() }, { [f]: 'x\n' })).harness, f)
+  }
+})
+
+test('a branch git cannot compare is an error, not a small change', async () => {
+  const r = kitRepo()
+  await assert.rejects(branchChanges({ cwd: r.root, base: 'no-such-branch', commit: 'main', main: r.root, settings }), /git diff/)
+})
+
 test('a branch cannot hide its size or its words from the triage with .gitattributes or binary bytes', async () => {
   const long = "const password = read()\n".repeat(900)
   const hidden = await triaged({}, { '.gitattributes': '* -diff\n', 'src/a.ts': long })
@@ -359,6 +396,26 @@ test('a task file not committed yet is committed before its builder starts, so i
   const run = r.node(['harness/bin/workflow.mjs', '1'])
   assert.equal(r.status('one'), 'done', run.stdout + run.stderr)
   assert.match(r.sh('git', ['log', '--format=%s']), /graph\(one\): add the task/)
+})
+
+test('a task file that turns up during a run with its own may_edit_tests waits for a person to commit it', () => {
+  const r = kitRepo({ 'harness/graph/one.md': task('one') }, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
+  // Something in the run (a builder writing outside its worktree) files a task with a grant.
+  const late = join(r.root, 'harness', 'graph', 'two.md')
+  const text = task('two', { deps: ['one'], extra: 'may_edit_tests:\n  - test/old.test.mjs\n' })
+  writeFileSync(join(r.root, '.git', 'hooks', 'post-commit'), `#!/bin/sh\n[ -e ${JSON.stringify(late)} ] || cat > ${JSON.stringify(late)} <<'EOF'\n${text}EOF\n`, { mode: 0o755 })
+  const run = r.node(['harness/bin/workflow.mjs', 'all'])
+  assert.equal(r.status('one'), 'done', run.stdout + run.stderr)
+  assert.equal(r.status('two'), 'blocked', run.stdout + run.stderr)
+  assert.match(readFileSync(late, 'utf8'), /may_edit_tests.*commit/)
+  assert.equal(r.sh('git', ['ls-tree', '--name-only', 'main', 'harness/graph/two.md']), '', 'the runner did not commit the grant')
+})
+
+test('a task file with may_edit_tests that was there when the run started is committed and built', () => {
+  const r = kitRepo({}, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
+  writeFileSync(join(r.root, 'harness', 'graph', 'one.md'), task('one', { extra: 'may_edit_tests:\n  - test/old.test.mjs\n' }))
+  const run = r.node(['harness/bin/workflow.mjs', '1'])
+  assert.equal(r.status('one'), 'done', run.stdout + run.stderr)
 })
 
 test('a task the runner itself fails on twice in a run is blocked, not picked up again for ever', () => {

@@ -154,6 +154,29 @@ test('an expected result beside the source is guarded like a test: updating a sn
   }
 })
 
+test('existing tests and expected results are guarded wherever common tools keep them, whatever the case', () => {
+  const { pattern, protect } = testsOf(projectSettings(kitRepo().root))
+  const guarded = (p) => pattern.test(p) || protect.test(p)
+  for (const p of [
+    'src/view.test.mjs.snapshot', 'src/v.snap', 'src/__fixtures__/total.json', 'src/view.spec.ts-snapshots/total.png',
+    'src/__image_snapshots__/total-snap.png', 'src/__screenshots__/a.png', 'testdata/a.golden', 'src/test_app.py', 'src/app_test.py',
+    'conftest.py', 'pkg/total_test.go', 'src/card.cy.tsx', 'src/foo-test.js', 'src/test.js', 'src/test-a.js', 'src/X.TEST.ts',
+    'Tests/AppTests/__Snapshots__/a.1.png', 'AppUITests/Login.swift', 'MilaTests/Score.swift', 'Sources/ScoreTests.swift', 'spec/models/user_spec.rb',
+  ]) assert.ok(guarded(p), p)
+  for (const p of [
+    'src/latest.js', 'src/contest.ts', 'contests/list.js', 'src/Latest.swift', 'src/__generated__/types.ts', 'src/snapshots.ts', 'specs/product.md', 'src/attest.go', 'src/protest.py', 'src/testimonials.tsx',
+  ]) assert.ok(!guarded(p), `${p} is ordinary code`)
+})
+
+test('a snapshot node itself wrote is guarded: rewriting it to match broken code is refused', () => {
+  const r = kitRepo({ 'harness/graph/alpha.md': task('alpha'), 'src/view.test.mjs.snapshot': 'exports[`v 1`] = `1`;\n' })
+  const wt = r.worktree('alpha')
+  writeFileSync(join(wt, 'src', 'view.test.mjs.snapshot'), 'exports[`v 1`] = `broken`;\n')
+  const g = gate(r, wt)
+  assert.equal(g.status, 1)
+  assert.match(g.stderr, /view\.test\.mjs\.snapshot/)
+})
+
 test('a task whose file is not on the base fails its verify gate instead of skipping it', () => {
   const r = kitRepo()
   const g = r.node(['harness/bin/verify.mjs', 'task-verify'], { cwd: r.worktree('ghost') })

@@ -62,6 +62,20 @@ function filesTheChecksName(main, settings) {
 /** The parts of a package.json that decide what a check runs. */
 const checkParts = (pkg) => JSON.stringify(['scripts', 'jest', 'vitest', 'eslintConfig', 'babel', 'mocha', 'ava', 'c8', 'nyc'].map((k) => pkg[k] ?? null))
 
+// The sections of a pyproject.toml with no say in what a check runs: the package and its dependencies.
+const TOML_PLAIN = /^(project|build-system|dependency-groups|tool\.(poetry|uv))(\.|$)/
+
+/** A pyproject.toml without those sections: what is left decides what pytest and the linters run. A
+ *  line it cannot place stays in, so a doubt goes to a person. */
+function tomlChecks(text) {
+  let plain = false
+  return (text ?? '').split('\n').map((l) => l.trim()).filter((l) => {
+    const section = l.match(/^\[{1,2}\s*([\w."' -]+?)\s*\]{1,2}\s*(#.*)?$/)?.[1]
+    if (section) plain = TOML_PLAIN.test(section.replace(/["' ]/g, ''))
+    return !plain && l && !l.startsWith('#')
+  }).join('\n')
+}
+
 /**
  * The changes of the commit `commit` against where it left `base`, for reviewNeeded: { files, added }.
  * Read from the commits, never from the files on disk. `cwd` is any checkout of the repo, `main` the
@@ -69,7 +83,12 @@ const checkParts = (pkg) => JSON.stringify(['scripts', 'jest', 'vitest', 'eslint
  */
 export async function branchChanges({ cwd, base, commit, main, settings }) {
   const range = `${base}...${commit}`
-  const diff = async (...args) => (await run('git', ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', ...args, range], { cwd })).stdout
+  // Nothing read is not nothing changed: a diff that fails stops the task.
+  const diff = async (...args) => {
+    const r = await run('git', ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', ...args, range], { cwd })
+    if (!r.ok) throw new Error(`git diff ${range} failed: ${r.stderr.trim().slice(0, 200) || r.code}`)
+    return r.stdout
+  }
   const from = tryGit(cwd, ['merge-base', base, commit])
   const at = (ref, path) => tryGit(cwd, ['show', `${ref}:${path}`])
   const isNew = new Set(fields(await diff('-z', '--name-only', '--diff-filter=A')))
@@ -79,7 +98,20 @@ export async function branchChanges({ cwd, base, commit, main, settings }) {
     const [before, after] = [parsed(at(from, path)), parsed(at(commit, path))]
     return !before || !after || checkParts(before) !== checkParts(after)
   }
-  const startsPackage = (path) => ['package.json', 'pyproject.toml'].some((f) => isNew.has(posix.join(posix.dirname(path), f)))
+  const beside = (path, f) => posix.join(posix.dirname(path), f)
+  // Python that was already in or under the folder of `path`: its tests ran with the setup they had.
+  const hadPython = (path) => fields(tryGit(cwd, ['ls-tree', '-r', '--name-only', '-z', from, '--', `${posix.dirname(path)}/`]) ?? '').some((p) => p.endsWith('.py'))
+  const startsPackage = (path) => isNew.has(beside(path, 'package.json')) || (isNew.has(beside(path, 'pyproject.toml')) && !hadPython(path))
+  const changesSetup = (path) => {
+    if (TOOL_SETUP.test(path)) return !(isNew.has(path) && startsPackage(path))
+    switch (posix.basename(path)) {
+      case 'package.json': return changesAPackageCheck(path)
+      case 'pyproject.toml': return tomlChecks(at(from, path)) !== tomlChecks(at(commit, path)) && !(isNew.has(path) && !hadPython(path))
+      // It runs for every test below it, so a new one can skip tests that were there.
+      case 'conftest.py': return !isNew.has(path) || hadPython(path)
+      default: return false
+    }
+  }
   const files = fields(await diff('-z', '--numstat')).map((l) => {
     const [a, d, ...name] = l.split('\t')
     const path = name.join('\t')
@@ -87,7 +119,7 @@ export async function branchChanges({ cwd, base, commit, main, settings }) {
       path,
       lines: (Number(a) || 0) + (Number(d) || 0),
       unread: a === '-' && !MEDIA.test(path),
-      machinery: (named.has(path) && !LOCKFILES.test(path)) || (TOOL_SETUP.test(path) && !startsPackage(path)) || (/(^|\/)package\.json$/.test(path) && changesAPackageCheck(path)),
+      machinery: (named.has(path) && !LOCKFILES.test(path)) || changesSetup(path),
       newTask: isNew.has(path) && /^harness\/graph\/[^/]+\.md$/.test(path) && !/^['"]?may_edit_tests/m.test(at(commit, path) ?? 'may_edit_tests'),
     }
   })

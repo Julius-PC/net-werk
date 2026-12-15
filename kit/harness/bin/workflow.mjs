@@ -305,6 +305,11 @@ async function main() {
     }
     return null
   }
+  // The task files not on the base as this run starts: a person's or the planner's, so the runner may
+  // commit them. One that turns up later may be a builder's, and must not grant itself a test edit.
+  const onBase = async (id) => (await run('git', ['cat-file', '-e', `${base}:harness/graph/${id}.md`])).ok
+  const uncommitted = new Set()
+  for (const f of readdirSync(join(ROOT, 'harness', 'graph'))) if (f.endsWith('.md') && !(await onBase(f.slice(0, -3)))) uncommitted.add(f.slice(0, -3))
   for (const id of left) await graph('set', id, 'todo', '--notes', 'An earlier workflow run stopped while working on this task; picked up again.')
   emit('run-start', { workflow: workflow.name, settings: { ...settings, max_tasks_per_run: shownMax }, base, simulate, resumed: left })
   if (left.length) say(`» picked up again after an earlier run stopped: ${left.join(', ')}`)
@@ -392,11 +397,18 @@ async function main() {
     const task = parseFrontmatter(readFileSync(file, 'utf8'), `${id}.md`).data
     const phase = task.phase ?? null
     let attempt = 1
+    if (task.may_edit_tests && !uncommitted.has(id) && !(await onBase(id))) {
+      const reason = `harness/graph/${id}.md turned up during the run with may_edit_tests, which only a person or the planner grants. Check it, commit it, then unblock the task.`
+      await serial(() => graph('set', id, 'blocked', '--notes', reason)) // left uncommitted: that is the person's yes
+      emit('task-end', { task: id, result: 'blocked', reason })
+      say(`» ${id}: blocked — ${reason}`)
+      return 'blocked'
+    }
     await serial(async () => {
       // A task file not committed yet is committed first: its branch starts from the base, and the
       // gates read the task's verify: and may_edit_tests there.
       const path = join('harness', 'graph', `${id}.md`)
-      if (!(await run('git', ['cat-file', '-e', `${base}:harness/graph/${id}.md`])).ok) {
+      if (!(await onBase(id))) {
         await run('git', ['add', path])
         await run('git', ['commit', '-qm', `graph(${id}): add the task`, '--', path])
       }

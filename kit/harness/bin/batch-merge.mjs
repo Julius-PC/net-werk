@@ -69,11 +69,12 @@ export async function mergeCommit(id, title, { branch, commit }, how, cwd) {
 }
 
 /** A merged task's worktree and branch go, from the main checkout `root`, which has the merge. A
- *  branch with commits that did not merge (made after its checks), or a worktree with uncommitted
- *  or untracked work, is kept, and said (ignored files such as
+ *  branch with commits that did not merge (made after its checks), or a worktree with such commits
+ *  on no branch, or with uncommitted or untracked work, is kept, and said (ignored files such as
  *  packages do not count). The prune clears the entry of a worktree folder deleted by hand. */
 export async function removeTask(root, branch, wt, { say = () => {} } = {}) {
-  const late = Number((await run('git', ['rev-list', '--count', `HEAD..${branch}`], { cwd: root })).stdout.trim()) || 0
+  const tips = [branch, ...(existsSync(wt) ? [(await run('git', ['rev-parse', 'HEAD'], { cwd: wt })).stdout.trim()] : [])].filter(Boolean)
+  const late = Number((await run('git', ['rev-list', '--count', ...tips, '^HEAD'], { cwd: root })).stdout.trim()) || 0
   if (late) { say(`» ${basename(wt)}: kept ${branch}, it has ${late} commit(s) made after its checks, which did not merge`); return false }
   if (existsSync(wt)) {
     const r = await run('git', ['worktree', 'remove', wt], { cwd: root })

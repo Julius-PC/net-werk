@@ -183,6 +183,15 @@ test('a merged task\'s worktree and branch are removed and pruned; one with unsa
   assert.ok(existsSync(join(wb, 'unsaved.txt')))
   assert.match(said.join('\n'), /kept .*unsaved work/)
 
+  // Committed on no branch at all: removing the worktree would lose it.
+  const wd = r.worktree('d')
+  r.sh('git', ['checkout', '-q', '--detach'], wd)
+  writeFileSync(join(wd, 'late.txt'), 'work\n')
+  r.sh('git', ['add', '-A'], wd)
+  r.sh('git', ['commit', '-qm', 'late'], wd)
+  assert.equal(await removeTask(r.root, 'wf/d', wd, { say: (l) => said.push(l) }), false)
+  assert.ok(existsSync(join(wd, 'late.txt')))
+
   // A worktree folder deleted by hand: prune clears its entry, so its branch can go.
   const wc = r.worktree('c')
   rmSync(wc, { recursive: true, force: true })

@@ -132,12 +132,13 @@ built to be fast on a laptop:
   `[time-limit]` tests. A failing batch is halved until the task that broke it is found; it goes
   back to `todo` with the failing test named. The rest of the feature is reviewed once at
   converge.
-- **Gates that come with it:** `test-edits` refuses changes to existing tests (unless the task's
-  `may_edit_tests` lists them on main) and `time-limit-tags` fails a test that times real elapsed
+- **Gates that come with it:** `test-edits` refuses changes to existing tests, fixtures, snapshots and
+  golden files (unless the task's `may_edit_tests` lists them on main; a project's `tests.protect`
+  replaces the built-in list of places, so repeat what it still needs) and `time-limit-tags` fails a test that times real elapsed
   time without `[time-limit]` in its name.
 - **Waits for a person, always:** a task that changes what checks the work (the harness, `specs/`,
-  `CLAUDE.md`, the test, type or lint setup, `package.json` scripts, a script the gates call, or an
-  existing task file), even with `merge: always`. `settings.machinery` adds a project's own paths.
+  `CLAUDE.md`, the test, type or lint setup, `package.json` scripts, the pytest and
+  linter sections of `pyproject.toml`, a script the gates call, or an existing task file), even with `merge: always`. `settings.machinery` adds a project's own paths.
   Give such changes their own small task, so the rest of the graph does not wait on them.
 - **Settings** in `workflow.json`: `max_parallel` (3) and `max_load_per_core` (2) hold new tasks
   while the machine is busy; `batch.size` and `batch.every_minutes`; `tests.run` / `tests.full`;

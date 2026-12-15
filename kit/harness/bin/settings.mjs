@@ -10,10 +10,17 @@ import { join } from 'node:path'
 export const SENSITIVE_PATHS = String.raw`(^|[/._-])(auth|login|logout|sign-?in|sign-?up|session|passwords?|oauth|tokens?|secrets?|credentials?|api-?keys?|keys|payments?|billing|checkout|stripe|invoices?|refunds?|wallet|money|privacy|personal|pii|gdpr|consent)([/._-]|$)|(^|/)\.env`
 export const SENSITIVE_WORDS = String.raw`\b(password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|bearer|session[_-]?id|stripe|charge|refund|payout|card[_-]?number|iban|ssn|date[_ ]of[_ ]birth)\b|process\.env\.\w*(KEY|SECRET|TOKEN|PASSWORD)`
 
-// How a test file is named, and where test helpers, fixtures and expected results (snapshots) live, when the project does not
-// say. The test-edits gate guards both; only test files are run.
+// How a test file that tests.run can run is named, when the project does not say.
 export const TEST_FILE = String.raw`\.(test|spec)\.[cm]?[jt]sx?$`
-export const TEST_DIRS = String.raw`(^|/)(test|tests|spec|e2e|cypress|__tests__|__snapshots__|__mocks__|fixtures)/|\.snap$|(^|/)conftest\.py$`
+// What else the test-edits gate guards, when the project does not say: tests of other tools and
+// languages, test helpers, fixtures, and expected results (snapshots, golden files, screenshots).
+// Read without case. A false alarm costs a line in may_edit_tests; a miss lets broken code through.
+export const TEST_GUARD = [
+  String.raw`(^|/)(test|spec|e2e|cypress|testdata|fixtures|[\w.-]*(?<!con)tests|__\w*(tests?|snapshots?|screenshots?|mocks?|fixtures?)__)/`,
+  String.raw`-snapshots/`, String.raw`\.(snap|snapshot|storyshot|golden)$`,
+  String.raw`\.(test|spec|cy|e2e)\.[cm]?[jt]sx?$`, String.raw`(^|/)test([-_][^/]*)?\.[cm]?[jt]sx?$`, String.raw`[-_]test\.[cm]?[jt]sx?$`,
+  String.raw`(^|/)(conftest|test_[^/]*|[^/]*_test)\.py$`, String.raw`_(test|spec)\.(go|rb|exs|dart)$`, String.raw`(?<!la|con)tests?\.(swift|java|kts?|cs)$`,
+].join('|')
 
 // Files the harness writes for itself; they change no test and do not count toward a task's size.
 export const HARNESS_OWN = /^harness\/(graph|runs|features)\/|^harness\/converge\.json$/
@@ -33,14 +40,14 @@ export const MACHINERY = new RegExp([
   String.raw`(^|\/)\.(npmrc|gitattributes|gitmodules)$`,
 ].join('|'))
 
-// The setup of the test, type and lint tools. Machinery too, except in the branch that starts the
-// package (its package.json or pyproject.toml is new there): that one has to write them.
-// pyproject.toml itself is left out, since every new dependency changes it: a project whose pytest
-// or lint settings live there can add it to settings.machinery.
+// The setup of the test, type and lint tools. Machinery too, except a new file in the branch that
+// starts the package (its package.json or pyproject.toml is new there): that one has to write them.
+// package.json and pyproject.toml hold such setup beside the dependencies: triage.mjs compares
+// those parts.
 export const TOOL_SETUP = new RegExp([
-  String.raw`(^|\/)(vitest|jest|playwright|vite|babel|eslint)[\w.-]*\.config\.`, String.raw`(^|\/)\.(eslintrc|mocharc|babelrc|swcrc)`,
-  String.raw`(^|\/)[tj]sconfig[\w.-]*\.json$`, String.raw`(^|\/)(pytest|tox)\.ini$`,
-  String.raw`(^|\/)(vitest|jest)\.(setup|workspace)\.`, String.raw`(^|\/)biome\.jsonc?$`, String.raw`(^|\/)Makefile$`,
+  String.raw`(^|\/)(vitest|jest|playwright|cypress|ava|vite|babel|eslint)[\w.-]*\.config\.`, String.raw`(^|\/)\.(eslintrc|mocharc|babelrc|swcrc)`,
+  String.raw`(^|\/)[tj]sconfig[\w.-]*\.json$`, String.raw`(^|\/)((pytest|tox|mypy)\.ini|setup\.cfg|\.?ruff\.toml|bunfig\.toml)$`,
+  String.raw`(^|\/)((vitest|jest)[.-](setup|workspace)|setupTests|karma\.conf)\.`, String.raw`(^|\/)biome\.jsonc?$`, String.raw`(^|\/)(GNU)?[Mm]akefile$`,
 ].join('|'))
 
 // How packages are installed when settings.packages does not say.
@@ -117,7 +124,7 @@ export function testsOf(settings) {
     run: t.run ?? null,
     full: t.full ?? t.run ?? null,
     pattern: new RegExp(t.pattern ?? TEST_FILE),
-    protect: new RegExp(t.protect ?? TEST_DIRS),
+    protect: t.protect ? new RegExp(t.protect) : new RegExp(TEST_GUARD, 'i'),
     dirs: t.dirs ?? ['.'],
     full_triggers: (t.full_triggers ?? []).map((r) => new RegExp(r)),
   }
