@@ -236,7 +236,7 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .pill.todo { background: var(--surface-3); color: var(--ink-2); }
 .pill.blocked { background: var(--blocked-fill); }
 .pill.human { background: var(--human-fill); }
-.pill.review { background: var(--review-fill); }
+.pill.review, .pill.queued { background: var(--review-fill); }
 .pill.approve { background: var(--human-fill); }
 .pill.dropped { background: transparent; color: var(--ink-3); border: 1px dashed var(--dropped); text-decoration: line-through; }
 
@@ -313,8 +313,8 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .node.doing.held .frame { stroke: var(--ready); stroke-dasharray: 2 4; filter: none; }
 .node.doing.held .dot, .node.doing.held .port { fill: var(--ready); animation: none; }
 .node.doing.held .underline { fill: none; }
-.node.review .dot, .node.review .port { fill: var(--review); }
-.node.review .frame { stroke: var(--review); stroke-width: 1.5; }
+.node.review .dot, .node.review .port, .node.queued .dot, .node.queued .port { fill: var(--review); }
+.node.review .frame, .node.queued .frame { stroke: var(--review); stroke-width: 1.5; }
 .node.approve .dot, .node.approve .port { fill: var(--human); }
 .node.approve .frame { stroke: var(--human); stroke-width: 1.5; }
 .node.working .frame { filter: url(#glow); }
@@ -343,6 +343,7 @@ code, .mono { font-family: var(--mono); font-size: 11.5px; }
 .role-security-reviewer { --role: var(--stalled-fill); }
 .role-planner, .role-runner { --role: var(--surface-3); }
 .role-waiting { --role: var(--human-fill); }
+.role-queued { --role: var(--review-fill); }
 .role-stalled { --role: var(--stalled-fill); }
 .edge { fill: none; stroke: var(--edge); stroke-width: 1.1; transition: opacity .2s; }
 .edge.done { stroke: color-mix(in srgb, var(--done) 40%, var(--edge)); }

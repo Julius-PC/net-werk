@@ -190,6 +190,7 @@ const shortModel = (m) => String(m ?? '').replace(/^claude-/, '')
 // What an instance is doing right now, in two or three words: the badge on its node.
 function badgeText(i) {
   if (i.state === 'waiting') return 'waits for you'
+  if (i.state === 'queued') return 'queued'
   if (i.state === 'stalled') return 'stalled'
   if (i.state !== 'running') return null
   if (i.agent) return words(i.agent)
@@ -249,6 +250,7 @@ function renderSummary(d) {
     [running(d) ? 'doing' : 'stalled', d.counts.doing, running(d) ? 'var(--doing)' : 'var(--stalled)'],
     ['in review', d.counts.review, 'var(--review)'],
     ['to approve', d.counts.approve, 'var(--human)'],
+    ['queued', d.counts.queued, 'var(--review)'],
     ['ready', ready, 'var(--ready)'],
     ['blocked', d.counts.blocked, 'var(--blocked)'],
   ]
@@ -1099,7 +1101,7 @@ function renderWorkflowView(d, w) {
   const live = running(d)
   const at = new Map()
   for (const i of w.instances) {
-    const here = i.state === 'running' || i.state === 'stalled' ? i.step : i.state === 'waiting' ? 'approve' : null
+    const here = i.state === 'running' || i.state === 'stalled' ? i.step : i.state === 'waiting' ? 'approve' : i.state === 'queued' ? 'merge' : null
     if (here) (at.get(here) ?? at.set(here, []).get(here)).push(i)
   }
   const stateOf = (s) => {

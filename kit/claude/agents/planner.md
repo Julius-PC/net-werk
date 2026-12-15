@@ -20,8 +20,19 @@ build it. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
   `harness/schema/task.schema.json`). Each task fits one builder session, has `depends_on`
   for real order only, observable `acceptance` lines, a `spec:` path, and a `verify:` command
   when one exists.
-- Give work on screens and visual design the phase `ui` (or `design`), so the workflow's
-  designer plans it before it is built. Check `harness/workflow.json` for the phases it lists.
+- Plan by feature: give every task of one feature the same `spec:` (a spec file, or one
+  `file#section`). The workflow researches each feature once, and designs it once when it has
+  screen work, before its first task is built (`feature_steps` in `harness/workflow.json`); the
+  notes land in `harness/features/<feature>/` for every builder of it. You may write those notes
+  yourself when you already know the answer.
+- Give work on screens and visual design the phase `ui` (or `design`), so the feature's design
+  step runs. Check `harness/workflow.json` for the phases it lists.
+- Each task is built by one builder that writes its own tests. It may not change existing tests:
+  when a task changes behaviour an existing test pins on purpose, list that test file in the
+  task's `may_edit_tests`.
+- Only sensitive or big tasks get a reviewer of their own; the rest are reviewed with their
+  feature at converge. Set `review: task` on a small task that still deserves its own reviewer
+  (tricky logic, a migration).
 - `owner: human` for anything only a person can do: accounts, credentials, payments, legal
   terms, taste, DNS.
 - If the specs changed direction: drop superseded tasks with notes saying what replaced them,

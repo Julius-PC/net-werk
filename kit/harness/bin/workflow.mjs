@@ -1,36 +1,58 @@
 #!/usr/bin/env node
-// The workflow runner. Where loop.sh runs one agent on one task at a time, this runs every
-// ready task at once (up to a limit), each through the steps in harness/workflow.json, each in
-// its own git worktree and branch, with separate agents for research, design (UI tasks only),
-// tests, building, review and security review.
+// The workflow runner. Where loop.sh runs one agent on one task at a time, this runs every ready
+// task at once (up to a limit, and only while the machine has room), each through the steps in
+// harness/workflow.json, each in its own git worktree and branch.
 // (From the net-werk kit: https://github.com/Julius-PC/net-werk)
 //
 //   node harness/bin/workflow.mjs [max-tasks]     start a run; stops on its own
 //   node harness/bin/workflow.mjs all             no task count: runs until nothing is left for an agent
 //   node harness/bin/workflow.mjs converge [--spec specs/x.md]   only check finished features against
 //                                                their specs (see converge.mjs); --spec checks one now
+//   ... --parallel=N                              at most N tasks at once, for this run only
 //
 // It is plain code, not an agent: it picks tasks, makes worktrees, starts each agent with
-// `claude -p`, moves task statuses, writes events, merges, and decides when to stop. Agents
-// never talk to each other; they read files and the runner hands their output on.
+// `claude -p`, moves task statuses, writes events, merges, and decides when to stop.
+//
+// The work is planned so the expensive parts happen once, not once per task:
+//   per feature (a task's spec:)   research, and design when it has screen work, before its first
+//                                  task is built (feature_steps); the notes are kept in
+//                                  harness/features/<feature>/ for every later task
+//   per task                       one builder that writes the code and its own tests; the checks
+//                                  once (gates, affected tests, the project's own gates); its own
+//                                  reviewer only when it is sensitive (then the security reviewer
+//                                  too) or big; then the queue
+//   per merge batch                the full suite once, with the [time-limit] tests, at low load
+//                                  (batch-merge.mjs)
+//   per feature, at converge       one review of the feature against its spec, covering the tasks
+//                                  that had no reviewer of their own (converge.mjs)
 //
 // Writes:
 //   harness/runs/<run>/events.jsonl              one JSON object per line (what net-werk reads)
 //   harness/runs/<run>/agents/<task>-<step>-<attempt>.log   each agent's tool calls, live
-//   harness/runs/<run>/notes/<task>-research.md  the researcher's note
-//   harness/runs/<run>/notes/<task>-design.md    the designer's note (UI tasks)
+//   harness/runs/<run>/notes/<task>-checks.md    the checks step's result (a copy goes into the task's
+//                                                worktree, harness/.notes/, for its reviewer)
+//   harness/features/<feature>/research.md, design.md       the feature's notes, committed
 //   harness/.loop.log                            run header, one line per step, the stop line
 //
-// Stops when: nothing is ready for an agent, every task is done, it started max-tasks tasks,
-// the run's spend limit is reached, or Claude reports a usage limit. Tasks already running
-// finish first. Nothing is pushed.
+// Stops when: nothing is ready for an agent and the queue is merged, every task is done, it
+// started max-tasks tasks, the run's spend limit is reached, or Claude reports a usage limit.
+// Tasks already running finish first. Nothing is pushed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, unlinkSync, realpathSync } from 'node:fs'
-import { join, dirname, basename, resolve, sep } from 'node:path'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, realpathSync, rmSync } from 'node:fs'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawn, execFile } from 'node:child_process'
-import { featuresToCheck, parseConvergence, gapTasks, specOf, splitSpec, featureKey, featureText, markBuilt } from './converge.mjs'
-import { parseFrontmatter, serialize } from './graph.mjs'
+import { spawn } from 'node:child_process'
+import { loadavg, availableParallelism } from 'node:os'
+import { convergeRound } from './converge.mjs'
+import { parseFrontmatter } from './graph.mjs'
+import { settingsOf, testsOf } from './settings.mjs'
+import { branchChanges, reviewNeeded } from './triage.mjs'
+import { checksStep } from './checks.mjs'
+import { batchDue, runBatch } from './batch-merge.mjs'
+import { prepareWorktree, prunePackages } from './packages.mjs'
+import { featureNotes } from './features.mjs'
+import { simulateAgent } from './simulate.mjs'
+import { clip, clock, excludeEverywhere, run as runIn, sleep } from './proc.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -44,19 +66,19 @@ export function nextEdge(workflow, stepId, outcome) {
   return out.find((e) => e.when === outcome) ?? null
 }
 
-// Whether a step runs for a task. A step with a `phases` list runs only for tasks in one of
-// those phases (the designer runs for UI work); a step without one runs for every task.
-export function stepApplies(step, phase) {
-  if (!Array.isArray(step.phases)) return true
-  return step.phases.includes(phase)
+// Whether a step runs for a task. A step with `phases` runs only for tasks in one of them (the
+// designer, for screen work); a step with `only_if` only when one of those flags is set for the
+// task (`sensitive`, `big`, `forced`, `every`, `security`: see reviewNeeded). A step with neither always runs.
+export function stepApplies(step, phase, flags = {}) {
+  if (Array.isArray(step.phases) && !step.phases.includes(phase)) return false
+  if (Array.isArray(step.only_if) && !step.only_if.some((f) => flags[f])) return false
+  return true
 }
 
 // Where a task picked up after a stopped run starts again. `ends` are the task's step-end events
-// from the earlier run, in order. Agent steps that finished there (the researcher, designer, test
-// writer and builder) are not run again, because their notes and commits are kept; the walk
-// stops at the first step that did not finish, at any script or decision, and always at a
-// reviewer, so the work is checked again by a fresh session. Returns the step ids skipped and the
-// step to start at.
+// from the earlier run, in order. Agent steps that finished there are not run again, because their
+// commits are kept; the walk stops at the first step that did not finish, at any script or
+// decision, and always at a reviewer, so the work is checked again by a fresh session.
 export function resumePoint(workflow, ends) {
   const last = new Map()
   for (const e of ends) last.set(e.step, e.result)
@@ -71,13 +93,54 @@ export function resumePoint(workflow, ends) {
 }
 
 // Which ready tasks to start now. `parallel: "auto"` means as many as are ready, capped by
-// max_parallel, so independent tasks run side by side without overrunning the machine.
-export function pickTasks({ ready, active, settings, started, stopNew }) {
-  if (stopNew) return []
-  const cap = settings.parallel === 'auto' ? settings.max_parallel ?? 4 : Number(settings.parallel) || 1
+// max_parallel. While the machine is overloaded nothing new starts; running tasks carry on.
+export function pickTasks({ ready, active, settings, started, stopNew, overloaded = false }) {
+  if (stopNew || overloaded) return []
+  const cap = settings.parallel === 'auto' ? settings.max_parallel : Number(settings.parallel)
   const free = Math.max(0, cap - active.length)
-  const left = Math.max(0, (settings.max_tasks_per_run ?? Infinity) - started)
+  const left = Math.max(0, settings.max_tasks_per_run - started)
   return ready.filter((id) => !active.includes(id)).slice(0, Math.min(free, left))
+}
+
+// Whether new tasks wait because the machine is overloaded: the 1-minute load average per core is
+// above `max` (settings.max_load_per_core). Says one line when a hold starts and one when it ends.
+export function loadGate({ max, load = () => loadavg()[0], cores = () => availableParallelism(), say = () => {} } = {}) {
+  let holding = false
+  return () => {
+    const l = load()
+    const c = Math.max(1, cores())
+    const hold = l / c > max
+    if (hold && !holding) say(`» holding new tasks: load ${l.toFixed(1)} on ${c} cores (${(l / c).toFixed(1)} per core, limit ${max}); checking each minute`)
+    if (!hold && holding) say(`» load down to ${l.toFixed(1)} on ${c} cores; starting tasks again`)
+    holding = hold
+    return hold
+  }
+}
+
+// Commands a reviewer may not run: the checks step already ran them once, and its result is in
+// the reviewer's assignment.
+export const CHECK_COMMANDS = ['node harness/bin/verify.mjs', 'npm test', 'npm run test', 'npm run build', 'npx tsc', 'node --test', 'npx vitest', 'npx jest', 'pnpm test', 'yarn test']
+
+// Commands that change a branch, which a reviewer may not run. This is a first fence only: a
+// shell can reach the same ends other ways, so the runner also puts the branch back to the commit
+// it had before the reviewer started, whatever the reviewer did.
+export const BRANCH_COMMANDS = ['git commit', 'git reset', 'git push', 'git checkout', 'git switch', 'git restore', 'git rebase', 'git merge', 'git cherry-pick', 'git revert', 'git am', 'git apply', 'git stash', 'git add', 'git rm', 'git mv', 'git clean', 'git branch', 'git tag', 'git update-ref', 'git worktree', 'rm']
+
+// The claude CLI arguments for one agent step (everything but -p and the prompt).
+export function agentArgs(step, settings, { addDirs = [] } = {}) {
+  const args = ['--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits']
+  if (step.model) args.push('--model', step.model)
+  // Each agent session stops itself at the per-agent limit; the run's limit only stops new tasks.
+  if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
+  const deny = []
+  if (/reviewer$/.test(step.agent)) deny.push('Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...BRANCH_COMMANDS.map((c) => `Bash(${c}:*)`))
+  if (step.agent === 'reviewer' || step.agent === 'security-reviewer') deny.push(...[...CHECK_COMMANDS, ...settings.check_commands].map((c) => `Bash(${c}:*)`))
+  if (deny.length) args.push('--disallowedTools', ...deny)
+  if (settings.allowed_tools.length) args.push('--allowedTools', ...settings.allowed_tools)
+  args.push(...settings.claude_args)
+  if (step.claude_args) args.push(...step.claude_args)
+  for (const d of addDirs) args.push('--add-dir', d)
+  return args
 }
 
 // The JSON verdict a reviewer ends with: the last ```json block, or else the last {...}.
@@ -94,24 +157,46 @@ export function parseVerdict(text) {
   return null
 }
 
-// Merge on its own, or wait for a person? A conflict always waits; a sensitive task waits
-// unless the project chose to merge everything.
-export function decideMerge({ sensitive, conflict, merge }) {
-  if (conflict) return { wait: true, reason: 'The branch conflicts with the base branch. Resolve it by hand, or send it back.' }
-  if (merge === 'always') return { wait: false }
-  if (merge === 'never') return { wait: true, reason: 'This project approves every task by hand.' }
-  if (sensitive) return { wait: true, reason: `The security reviewer marked it sensitive: ${sensitive}` }
-  return { wait: false }
+// Merge on its own, or wait for a person? A conflict and a change to what checks the work always
+// wait, whatever the project chose; a sensitive task waits unless the project chose to merge
+// everything. Every reason is given, so a person approving for one knows of the others.
+export function decideMerge({ sensitive, conflict, merge, harness = null }) {
+  const reasons = [
+    harness && `It changes what checks the work (gates, settings, agents, specs or test setup): ${harness}`,
+    conflict && 'The branch conflicts with the base branch. Resolve it by hand, or send it back.',
+    sensitive && merge !== 'always' && `The security reviewer marked it sensitive: ${sensitive}`,
+  ].filter(Boolean)
+  if (!reasons.length && merge === 'never') reasons.push('This project approves every task by hand.')
+  return reasons.length ? { wait: true, reason: reasons.join(' Also: ') } : { wait: false }
 }
 
 export const isUsageLimit = (text) => /usage limit|limit (has been )?reached|rate.?limit|out of (extra )?usage|credit balance/i.test(String(text ?? ''))
 
+// Each agent runs in a process group of its own: an agent's tool that stops a command by
+// signalling its process group must not stop the runner and every other agent with it. `groups`
+// holds the live groups, so the runner can still stop them all when it is stopped itself.
+export function spawnAgent(cmd, args, opts, groups) {
+  const child = spawn(cmd, args, { ...opts, detached: true })
+  if (child.pid) {
+    groups.add(child.pid)
+    child.on('exit', () => groups.delete(child.pid))
+  }
+  return child
+}
+
+/** Send `sig` to every live agent's process group; returns how many were signalled. */
+export function stopAgents(groups, sig = 'SIGTERM', kill = process.kill) {
+  let n = 0
+  for (const g of groups) {
+    try { kill(-g, sig); n++ } catch { groups.delete(g) }
+  }
+  return n
+}
+
 /* ---------- plumbing --------------------------------------------------------- */
 
-const run = (cmd, args, opts = {}) => new Promise((res) => {
-  execFile(cmd, args, { cwd: ROOT, maxBuffer: 32 * 1024 * 1024, ...opts }, (err, stdout, stderr) =>
-    res({ ok: !err, code: err ? err.code ?? 1 : 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }))
-})
+// Commands run in the main checkout unless told otherwise.
+const run = (cmd, args, opts = {}) => runIn(cmd, args, { cwd: ROOT, ...opts })
 const graph = (...args) => run('node', ['harness/bin/graph.mjs', ...args])
 
 // Every git command and status write in the main checkout goes through this one queue, so two
@@ -119,27 +204,49 @@ const graph = (...args) => run('node', ['harness/bin/graph.mjs', ...args])
 let queue = Promise.resolve()
 const serial = (fn) => { const p = queue.then(fn, fn); queue = p.catch(() => {}); return p }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const clock = () => new Date().toTimeString().slice(0, 8)
 const stripFrontmatter = (s) => s.replace(/^---\n[\s\S]*?\n---\n?/, '')
-const clip = (s, n = 400) => { const one = String(s ?? '').replace(/\s+/g, ' ').trim(); return one.length > n ? one.slice(0, n - 1) + '…' : one }
+const LOAD_RECHECK_MS = 60_000
+
+// A task's worktree, new or left from an earlier run. Run under the git queue.
+async function openWorktree(wt, branch) {
+  if (existsSync(wt)) return
+  const exists = (await run('git', ['rev-parse', '--verify', '--quiet', branch])).ok
+  await run('git', ['worktree', 'add', wt, ...(exists ? [branch] : ['-b', branch])])
+}
+
+// Notes an agent reads (the feature's notes, the checks result) are copied into its own checkout, in
+// a folder git ignores, so no agent needs access to a folder outside it. The folder is made new from
+// the originals before each agent, so none reads what an earlier one changed there or is tripped
+// by what it removed. `notes` are { kind, path, name }; they come back with the copies' paths.
+const NOTES = join('harness', '.notes')
+function layNotes(wt, notes) {
+  if (realpathSync(join(wt, 'harness')) !== join(realpathSync(wt), 'harness')) throw new Error('harness/ in its worktree is a link to another folder')
+  excludeEverywhere(wt, `${NOTES}/`, 'notes the workflow runner copies in for its agents')
+  rmSync(join(wt, NOTES), { recursive: true, force: true })
+  mkdirSync(join(wt, NOTES))
+  return notes.map((n) => { const path = join(wt, NOTES, n.name); copyFileSync(n.path, path); return { ...n, path } })
+}
 
 /* ---------- one run ------------------------------------------------------------ */
 
 async function main() {
   const workflow = JSON.parse(readFileSync(join(ROOT, 'harness', 'workflow.json'), 'utf8'))
-  const settings = { ...workflow.settings }
+  const settings = settingsOf(workflow)
+  if (!workflow.steps.some((s) => s.id === 'checks')) throw new Error("harness/workflow.json has no 'checks' step, so nothing would say which commit may merge")
   const maxArg = Number(process.argv[2])
   if (maxArg > 0) settings.max_tasks_per_run = maxArg
   const untilDone = process.argv[2] === 'all'
   if (untilDone) settings.max_tasks_per_run = Infinity
+  const parallelArg = Number(process.argv.find((a) => a.startsWith('--parallel='))?.slice(11))
+  if (parallelArg > 0) settings.max_parallel = parallelArg
   const shownMax = untilDone ? 'all' : settings.max_tasks_per_run
   const simulate = !!workflow.simulate || process.argv.includes('--simulate')
   const convergeOnly = process.argv[2] === 'converge'
   const onlySpec = process.argv.includes('--spec') ? process.argv[process.argv.indexOf('--spec') + 1] : null
-  // Converge settings: off unless workflow.json says when; the spec reviewer is read-only (its name ends in reviewer).
-  if (settings.converge != null && (typeof settings.converge !== 'object' || Array.isArray(settings.converge))) throw new Error('workflow.json settings.converge must be an object like {"when": "on-feature-done"}')
-  const conv = { when: 'off', agent: 'spec-reviewer', max_rounds: 3, ...settings.converge }
+  // Converge: off unless workflow.json says when; the spec reviewer is read-only (its name ends in reviewer).
+  const conv = settings.converge
+  const minutes = settings.checks_timeout_minutes
+  const tests = testsOf(settings)
 
   const runId = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   const runDir = join(ROOT, 'harness', 'runs', runId)
@@ -152,6 +259,28 @@ async function main() {
   const emit = (event, fields = {}) =>
     appendFileSync(join(runDir, 'events.jsonl'), JSON.stringify({ t: new Date().toISOString(), event, run: runId, ...fields }) + '\n')
 
+  const agentGroups = new Set()
+  let started = 0
+  let cost = 0
+  let stopNew = null // why no new task may start: 'limit', 'spend', 'usage' or 'stopped'
+  const active = new Map() // task id (or BATCH) -> promise
+  const slots = new Set()
+
+  // Agents run in groups of their own, so a Ctrl-C or stop sent to the runner does not reach them by
+  // itself: pass it on, let the stopped tasks go back to todo (up to 5 s), then end with the signal's
+  // code. An agent cut off this way has not failed: its task is stopped, not a failed attempt.
+  let stopping = false
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+    process.on(sig, () => {
+      if (stopping) return
+      stopping = true
+      stopNew ??= 'stopped'
+      stopAgents(agentGroups, sig === 'SIGINT' ? 'SIGINT' : 'SIGTERM')
+      Promise.race([Promise.allSettled([...active.values()]), sleep(5000)])
+        .then(() => { stopAgents(agentGroups, 'SIGKILL'); process.exit(code) })
+    })
+  }
+
   raw('')
   // Local time, like loop.sh's header and the stamps on every line below it (it was UTC up to 0.4.0).
   const now = new Date()
@@ -163,18 +292,20 @@ async function main() {
   // Tasks an earlier run was holding when it was stopped go back to the queue. Their branch and
   // worktree are kept, so the next builder continues from what was already committed there.
   const left = JSON.parse((await graph('next', '--all')).stdout || '{}').claimed ?? []
-  // The newest earlier run that recorded steps for a task, and that task's step-end events in it.
+  // The newest earlier run that recorded steps for a task, its step-end events there, and how it ended.
   const earlierRun = (id) => {
     const runsDir = join(ROOT, 'harness', 'runs')
     for (const r of readdirSync(runsDir).filter((d) => d !== runId).sort().reverse()) {
       const f = join(runsDir, r, 'events.jsonl')
       if (!existsSync(f)) continue
-      const ends = readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return {} } })
-        .filter((e) => e.task === id && e.event === 'step-end')
-      if (ends.length) return { run: r, ends }
+      const events = readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return {} } })
+        .filter((e) => e.task === id)
+      const ends = events.filter((e) => e.event === 'step-end')
+      if (ends.length) return { run: r, ends, result: events.findLast((e) => e.event === 'task-end')?.result }
     }
     return null
   }
+  const onBase = async (id) => (await run('git', ['cat-file', '-e', `${base}:harness/graph/${id}.md`])).ok
   for (const id of left) await graph('set', id, 'todo', '--notes', 'An earlier workflow run stopped while working on this task; picked up again.')
   emit('run-start', { workflow: workflow.name, settings: { ...settings, max_tasks_per_run: shownMax }, base, simulate, resumed: left })
   if (left.length) say(`» picked up again after an earlier run stopped: ${left.join(', ')}`)
@@ -189,42 +320,39 @@ async function main() {
     return agents[role]
   }
 
-  let started = 0
-  let cost = 0
-  let stopNew = null // why no new task may start: 'limit', 'spend' or 'usage'
-  const active = new Map() // task id -> promise
-  const slots = new Set()
-
   /* --- one agent session ------------------------------------------------------ */
-  async function runAgent(step, ctx) {
+  // Every session's cost counts toward the run, and a usage limit stops new work.
+  async function runAgent(step, ctx, opts) {
+    const res = await session(step, ctx, opts)
+    cost += res.cost
+    if (res.usage) stopNew = 'usage'
+    return res
+  }
+  const halted = () => stopNew === 'usage' || stopping
+
+  async function session(step, ctx, { addDirs = [] } = {}) {
+    if (stopping) return { ok: false, stopped: true, text: 'the runner is stopping', cost: 0 }
     const logPath = join(runDir, 'agents', `${ctx.id}-${step.id}-${ctx.attempt}.log`)
-    if (simulate) return simulateAgent(step, ctx, logPath)
+    if (simulate) return simulateAgent(step, ctx, logPath, { sim: workflow.simulate ?? {}, base })
     const body = agentFile(step.agent)
     if (!body) return { ok: false, text: `no agent file .claude/agents/${step.agent}.md`, cost: 0 }
     const prompt = [
       body, '', '---', '## Your assignment, from the workflow runner', '',
       `- Task \`${ctx.id}\`, attempt ${ctx.attempt} of ${settings.attempts}. Its brief is below.`,
       `- You are in a git worktree on branch \`${ctx.branch}\`. The base branch is \`${base}\`.`,
-      step.agent === 'researcher' ? `- Write your note to: ${ctx.notePath}` : existsSync(ctx.notePath) ? `- The researcher's note: ${ctx.notePath}` : null,
-      step.agent === 'designer' ? `- Write your design note to: ${ctx.designPath}` : existsSync(ctx.designPath) ? `- The designer's note, which the work must follow: ${ctx.designPath}` : null,
+      ctx.writeNote ? `- Write your note to: ${ctx.writeNote}` : null,
+      ...(ctx.featureNotes ?? []).map((n) => `- The feature's ${n.kind} note, written once for all its tasks${n.kind === 'design' ? ', which the work must follow' : ''}: ${n.path}`),
+      ctx.checksPath ? `- The checks step's result, run once on this branch: ${ctx.checksPath}. Read it; do not run the gates or tests again.` : null,
       ctx.findings ? `- Findings from the last attempt, to fix first:\n${ctx.findings}` : null,
       '', ctx.brief,
     ].filter((l) => l !== null).join('\n')
-    const readOnly = /reviewer$/.test(step.agent)
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits']
-    if (step.model) args.push('--model', step.model)
-    // Each agent session stops itself at the per-agent limit; the run's limit only stops new tasks.
-    if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
-    if (readOnly) args.push('--disallowedTools', 'Write,Edit,MultiEdit,NotebookEdit')
-    // The notes live in the run folder, outside the task's worktree, where an agent may not write
-    // unless the folder is added. The researcher and designer write there; the rest read.
-    args.push('--add-dir', dirname(ctx.notePath))
+    const args = ['-p', prompt, ...agentArgs(step, settings, { addDirs })]
 
     // spawn() needs an open file descriptor for the log, not a stream that has not opened yet.
     const out = openSync(logPath, 'a')
     const fmt = spawn('node', [join(ROOT, 'harness', 'bin', 'stream.mjs')], { stdio: ['pipe', out, out] })
     const fmtDone = new Promise((r) => fmt.on('close', r))
-    const child = spawn('claude', args, { cwd: ctx.wt, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawnAgent('claude', args, { cwd: ctx.wt, stdio: ['ignore', 'pipe', 'pipe'] }, agentGroups)
     let result = null
     let stderr = ''
     let buf = ''
@@ -244,54 +372,16 @@ async function main() {
     await fmtDone
     closeSync(out)
     const text = result?.result ?? stderr
-    return { ok: code === 0 && result?.subtype === 'success', text, cost: result?.total_cost_usd ?? 0, turns: result?.num_turns ?? null, usage: isUsageLimit(text) || isUsageLimit(stderr) }
+    const ok = code === 0 && result?.subtype === 'success'
+    // Only a failed session can have hit the usage limit: an agent that writes about an API's
+    // "rate limit" must not stop the run. A session that ended well keeps its result even if the
+    // runner is now stopping.
+    return { ok, stopped: stopping && !ok, text, cost: result?.total_cost_usd ?? 0, turns: result?.num_turns ?? null, usage: !ok && (isUsageLimit(text) || isUsageLimit(stderr)) }
   }
 
-  // The demo's agents: the same steps, events and logs, with no model call. They make real
-  // commits on the task branch, so the merge is real too.
-  async function simulateAgent(step, ctx, logPath) {
-    const sim = workflow.simulate ?? {}
-    const line = (t) => appendFileSync(logPath, `${clock()}  ${t}\n`)
-    line(`agent started (simulated ${step.agent})`)
-    const lines = {
-      researcher: ['▸ read specs', '▸ WebSearch best way to do this', '» found an official API and a maintained library'],
-      designer: ['▸ read DESIGN.md and the tokens', '▸ read the screens this task touches', '» layout, states and accessibility decided'],
-      'test-writer': ['▸ read the acceptance lines', `▸ write tests/${ctx.id}.test.txt`, '▸ $ npm test (fails, as it should)'],
-      builder: ['▸ subagent: read the code this task touches', `▸ write src/${ctx.id}.txt`, '▸ $ npm test', '▸ $ git commit'],
-      reviewer: [`▸ $ git diff ${base}...HEAD`, '▸ $ npm test', '» checking each acceptance line'],
-      'security-reviewer': ['▸ read CLAUDE.md', `▸ $ git diff ${base}...HEAD`, '» checking secrets, private data, access, money'],
-      'spec-reviewer': [`▸ read ${ctx.spec}`, '▸ grep for each requirement', '» checking the feature against the whole spec'],
-    }[step.agent] ?? []
-    for (const l of lines) { await sleep(500 + Math.random() * (sim.step_ms ?? 1500)); line(l) }
-    const commit = async (file, msg) => {
-      mkdirSync(join(ctx.wt, dirname(file)), { recursive: true })
-      writeFileSync(join(ctx.wt, file), `${msg}\nattempt ${ctx.attempt}\n`)
-      await run('git', ['add', file], { cwd: ctx.wt })
-      await run('git', ['commit', '-qm', msg], { cwd: ctx.wt })
-    }
-    let text = 'done'
-    if (step.agent === 'researcher') writeFileSync(ctx.notePath, `# ${ctx.id}: research (simulated)\n\n**Recommendation:** use the documented API.\n`)
-    if (step.agent === 'designer') writeFileSync(ctx.designPath, `# ${ctx.id}: design (simulated)\n\n**Layout:** one column on a phone, two from 900px.\n`)
-    if (step.agent === 'test-writer') await commit(`tests/${ctx.id}.test.txt`, `test(${ctx.id}): tests from the acceptance lines`)
-    if (step.agent === 'builder') await commit(`src/${ctx.id}.txt`, `build(${ctx.id}): simulated build`)
-    if (step.agent === 'reviewer') {
-      const fail = (sim.fail_review ?? []).includes(ctx.id) && ctx.attempt === 1
-      text = '```json\n' + JSON.stringify(fail
-        ? { verdict: 'fail', findings: [{ line: 'acceptance 2', where: `src/${ctx.id}.txt:1`, problem: 'the empty case is not handled' }] }
-        : { verdict: 'pass', findings: [] }) + '\n```'
-    }
-    if (step.agent === 'spec-reviewer') {
-      text = '```json\n' + JSON.stringify((sim.converge_gaps ?? []).includes(ctx.spec)
-        ? { converged: false, gaps: [{ spec_line: 'Lists show an empty state', missing: 'no empty state', task: { id: 'empty-state', title: 'Show a message when the list is empty', acceptance: ['An empty list shows a one-line message'] } }] }
-        : { converged: true, gaps: [] }) + '\n```'
-    }
-    if (step.agent === 'security-reviewer') {
-      const sensitive = (sim.sensitive ?? []).includes(ctx.id)
-      text = '```json\n' + JSON.stringify({ verdict: 'pass', sensitive, reasons: sensitive ? ['it changes who can sign in'] : [], findings: [] }) + '\n```'
-    }
-    line(`agent finished: success in 3s, ${4 + lines.length} turns`)
-    return { ok: true, text, cost: 0, turns: 4 + lines.length, usage: false }
-  }
+  const featureSteps = workflow.feature_steps ?? []
+  const notesFor = featureNotes({ root: ROOT, base, runDir, steps: featureSteps, runAgent, serial, emit, say, halted })
+  const converging = { root: ROOT, base, conv, steps: featureSteps, runAgent, serial, emit, say, halted }
 
   /* --- one task through the workflow ----------------------------------------- */
   async function runTask(id, slot) {
@@ -299,26 +389,44 @@ async function main() {
     const wt = join(ROOT, 'harness', '.worktrees', id)
     const head = (await graph('brief', id)).stdout
     const title = head.match(/^title:\s+(.*)$/m)?.[1] ?? id
-    const phase = head.match(/^phase:\s+(.*)$/m)?.[1]?.trim() ?? null
+    const file = join(ROOT, 'harness', 'graph', `${id}.md`)
+    const task = parseFrontmatter(readFileSync(file, 'utf8'), `${id}.md`).data
+    const phase = task.phase ?? null
     let attempt = 1
+    // The runner cannot tell a person's uncommitted file from one a builder wrote into the main checkout.
+    if (task.may_edit_tests?.length && !(await onBase(id))) {
+      const reason = `harness/graph/${id}.md is not committed and has may_edit_tests, which only a person or the planner grants. Check it, commit it, then unblock the task.`
+      await serial(() => graph('set', id, 'blocked', '--notes', reason)) // left uncommitted: that is the person's yes
+      emit('task-end', { task: id, result: 'blocked', reason })
+      say(`» ${id}: blocked — ${reason}`)
+      return 'blocked'
+    }
     await serial(async () => {
-      if (!existsSync(wt)) {
-        const exists = (await run('git', ['rev-parse', '--verify', '--quiet', branch])).ok
-        await run('git', ['worktree', 'add', wt, ...(exists ? [branch] : ['-b', branch])])
+      // A task file not committed yet is committed first: its branch starts from the base, and the
+      // gates read the task's verify: and may_edit_tests there.
+      const path = join('harness', 'graph', `${id}.md`)
+      if (!(await onBase(id))) {
+        await run('git', ['add', path])
+        await run('git', ['commit', '-qm', `graph(${id}): add the task`, '--', path])
       }
+      await openWorktree(wt, branch)
       await graph('set', id, 'doing', '--claim', slot, '--branch', branch, '--attempts', String(attempt))
     })
+    await prepareWorktree(id, wt, { main: ROOT, settings, say })
     emit('task-start', { task: id, title, slot, branch, worktree: `harness/.worktrees/${id}` })
-    const notes = join(runDir, 'notes')
-    const ctx = { id, branch, wt, attempt, findings: null, notePath: join(notes, `${id}-research.md`), designPath: join(notes, `${id}-design.md`) }
+    const ctx = { id, branch, wt, attempt, findings: null, checked: null }
+    const ofFeature = (await notesFor(task)).map((n) => ({ ...n, name: `feature-${n.kind}.md` }))
+    // Kept in the run folder for the record; a reviewer reads a copy.
+    const checksNote = { kind: 'checks', path: join(runDir, 'notes', `${id}-checks.md`), name: `${id}-checks.md` }
+    let flags = {}
+    let reviewed = 'feature'
     const finish = async (result, extra = {}) => {
       // A task that stops anywhere but merged keeps its new status in a commit of its own, so the
       // project's working tree is clean and the history shows why it stopped.
       if (result !== 'merged' && result !== 'done') {
         await serial(async () => {
-          const file = join('harness', 'graph', `${id}.md`)
-          await run('git', ['add', file])
-          await run('git', ['commit', '-qm', `workflow(${id}): ${result}`, '-m', extra.reason ?? '', '--', file])
+          await run('git', ['add', join('harness', 'graph', `${id}.md`)])
+          await run('git', ['commit', '-qm', `workflow(${id}): ${result}`, '-m', extra.reason ?? '', '--', join('harness', 'graph', `${id}.md`)])
         })
       }
       emit('task-end', { task: id, result, attempts: ctx.attempt, ...extra })
@@ -328,16 +436,13 @@ async function main() {
 
     let step = workflow.steps.find((s) => s.kind === 'start')
     let sensitive = null
-    // Picked up after a stopped run: carry on from where that run got to, with its notes.
-    const before = left.includes(id) ? earlierRun(id) : null
-    if (before) {
+    // Picked up after a stopped run: carry on from where that run got to. A task put back in todo
+    // when the runner was stopped is no longer claimed, so its 'stopped' end says the same.
+    const before = earlierRun(id)
+    if (before && (left.includes(id) || before.result === 'stopped')) {
       const { skipped, from } = resumePoint(workflow, before.ends)
       const built = Number((await run('git', ['rev-list', '--count', `${base}..HEAD`], { cwd: wt })).stdout.trim()) || 0
       if (from && (built || !skipped.includes('build'))) {
-        for (const name of [`${id}-research.md`, `${id}-design.md`]) {
-          const src = join(ROOT, 'harness', 'runs', before.run, 'notes', name)
-          if (existsSync(src)) copyFileSync(src, join(notes, name))
-        }
         for (const sid of skipped) emit('step-end', { task: id, step: sid, result: before.ends.findLast((e) => e.step === sid).result, note: `done in run ${before.run}` })
         say(`» ${id}: carries on at ${from}; ${skipped.join(', ')} finished in run ${before.run}`)
         step = workflow.steps.find((s) => s.id === from)
@@ -350,27 +455,29 @@ async function main() {
       if (step.kind === 'start') {
         // nothing to do
       } else if (step.kind === 'agent') {
-        if (step.agent === 'security-reviewer' && settings.security === 'off') { step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'pass')?.to); continue }
-        if (!stepApplies(step, phase)) {
-          emit('step-end', { task: id, step: step.id, agent: step.agent, result: 'skipped', note: `only for ${step.phases.join(', ')} tasks` })
-          step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'done')?.to)
+        if (!stepApplies(step, phase, flags)) {
+          const why = Array.isArray(step.phases) && !step.phases.includes(phase) ? `only for ${step.phases.join(', ')} tasks` : flags.why
+          emit('step-end', { task: id, step: step.id, agent: step.agent, result: 'skipped', note: why })
+          step = workflow.steps.find((s) => s.id === nextEdge(workflow, step.id, 'pass')?.to)
           continue
         }
         ctx.brief = (await graph('brief', id)).stdout
         emit('step-start', { task: id, step: step.id, agent: step.agent, model: step.model, attempt: ctx.attempt, slot })
         say(`» ${id}: ${step.agent} started (attempt ${ctx.attempt})`)
+        const reviews = /reviewer$/.test(step.agent)
+        const notes = layNotes(wt, reviews ? [...ofFeature, checksNote] : ofFeature)
+        ctx.featureNotes = notes.filter((n) => n.kind !== 'checks')
+        ctx.checksPath = notes.find((n) => n.kind === 'checks')?.path
         const res = await runAgent(step, ctx)
-        cost += res.cost
+        // A reviewer may not change the branch: it goes back to the commit that was checked.
+        if (reviews) note = await putBack(ctx.checked)
+        if (res.stopped) return stopTask(step, res.cost)
         if (res.usage) {
-          stopNew = 'usage'
           emit('step-end', { task: id, step: step.id, result: 'failed', note: 'usage limit', cost_usd: res.cost })
           await serial(() => graph('set', id, 'todo', '--notes', `Paused at ${step.label}: Claude reported a usage limit. Start the workflow again later.`))
           return finish('paused', { reason: 'usage limit' })
         }
-        if (/reviewer$/.test(step.agent)) {
-          // Reviewers are read-only: anything they changed in the worktree is thrown away.
-          const dirty = (await run('git', ['status', '--porcelain'], { cwd: wt })).stdout.trim()
-          if (dirty) { await run('git', ['checkout', '--', '.'], { cwd: wt }); await run('git', ['clean', '-fdq'], { cwd: wt }); note = 'it changed files; the changes were discarded' }
+        if (reviews) {
           const v = parseVerdict(res.text)
           if (!v) { outcome = 'fail'; ctx.findings = `- the ${step.agent} gave no verdict: ${clip(res.text, 200)}` }
           else {
@@ -394,43 +501,47 @@ async function main() {
             continue
           }
         } else {
-          // researcher, designer and test writer: a failure is noted, and the next step goes ahead.
-          // A researcher or designer that ends without writing its note has failed, whatever it says.
-          const notePath = step.agent === 'researcher' ? ctx.notePath : step.agent === 'designer' ? ctx.designPath : null
-          const noNote = res.ok && notePath && !existsSync(notePath)
-          const ok = res.ok && !noNote
-          emit('step-end', { task: id, step: step.id, agent: step.agent, result: ok ? 'done' : 'failed', note: ok ? null : noNote ? `no note written: ${clip(res.text, 160)}` : clip(res.text, 200), cost_usd: res.cost, turns: res.turns })
+          emit('step-end', { task: id, step: step.id, agent: step.agent, result: res.ok ? 'done' : 'failed', note: res.ok ? null : clip(res.text, 200), cost_usd: res.cost, turns: res.turns })
         }
         say(`» ${id}: ${step.agent} ${outcome === 'done' ? 'finished' : outcome}`)
       } else if (step.id === 'checks') {
         emit('step-start', { task: id, step: step.id, attempt: ctx.attempt, slot })
-        const hasGates = existsSync(join(wt, 'harness', 'bin', 'verify.mjs'))
-        const res = simulate || !hasGates ? { ok: true, stdout: hasGates ? '' : 'no harness/bin/verify.mjs on this branch' } : await run('node', ['harness/bin/verify.mjs'], { cwd: wt })
-        outcome = res.ok ? 'pass' : 'fail'
-        if (!res.ok) ctx.findings = `- the gates failed:\n${clip(res.stdout + res.stderr, 600)}`
-        else await serial(() => graph('set', id, 'review', '--claim', slot))
-        emit('step-end', { task: id, step: step.id, result: outcome, note: res.ok ? (res.stdout.trim() ? clip(res.stdout, 120) : null) : 'gates failed' })
+        // The lockfile may have changed (the builder added a package): relink before the gates.
+        await prepareWorktree(id, wt, { main: ROOT, settings, say })
+        const res = simulate
+          ? { outcome: 'pass', commit: (await run('git', ['rev-parse', 'HEAD'], { cwd: wt })).stdout.trim(), note: null, output: '' }
+          : await checksStep({ wt, base, task: id, tests, minutes, groups: agentGroups })
+        if (stopping) return stopTask(step)
+        outcome = res.outcome
+        if (outcome === 'fail') ctx.findings = res.findings
+        // Whether it gets its own reviewer: decided from the branch's diff once the gates pass.
+        let review = null
+        if (outcome === 'pass') {
+          ctx.checked = res.commit
+          review = reviewNeeded({ task, settings, ...(await branchChanges({ cwd: wt, base, commit: res.commit, main: ROOT, settings })) })
+          flags = review
+          reviewed = review.reviewed
+          await serial(() => graph('set', id, 'review', '--claim', slot))
+        }
+        writeFileSync(checksNote.path, [`# ${id}: checks, attempt ${ctx.attempt}: ${outcome}`, '',
+          review ? `Review: ${review.why}` : null, '', '```', clip(res.output, 6000) || res.note || '', '```', ''].filter((l) => l !== null).join('\n'))
+        emit('step-end', { task: id, step: step.id, result: outcome, note: res.note, review: review ? { reviewed: review.reviewed, sensitive: review.sensitive, big: review.big, why: review.why } : undefined })
       } else if (step.kind === 'decision') {
-        const conflict = !(await run('git', ['merge-tree', '--write-tree', base, branch])).ok
-        const d = decideMerge({ sensitive, conflict, merge: settings.merge })
+        const conflict = !(await run('git', ['merge-tree', '--write-tree', base, ctx.checked])).ok
+        const d = decideMerge({ sensitive, conflict, merge: settings.merge, harness: flags.harness })
         outcome = d.wait ? 'yes' : 'no'
         emit('step-end', { task: id, step: step.id, result: outcome, note: d.reason ?? null })
         if (d.wait) {
-          await serial(() => graph('set', id, 'approve', '--sensitive', d.reason))
-          const ask = `Merge ${branch} into ${base}?`
-          emit('approval-wait', { task: id, step: 'approve', ask, reason: d.reason, branch })
+          await serial(() => graph('set', id, 'approve', '--sensitive', d.reason, '--reviewed', reviewed, '--checked', ctx.checked))
+          emit('approval-wait', { task: id, step: 'approve', ask: `Merge ${branch} into ${base}?`, reason: d.reason, branch })
           return finish('waiting for you', { reason: d.reason })
         }
       } else if (step.id === 'merge') {
-        emit('step-start', { task: id, step: step.id, slot })
-        const merged = await mergeTask(id, title, branch, wt)
-        emit('step-end', { task: id, step: step.id, result: merged.ok ? 'done' : 'failed', note: merged.note })
-        if (!merged.ok) {
-          await serial(() => graph('set', id, 'approve', '--sensitive', merged.note))
-          emit('approval-wait', { task: id, step: 'approve', ask: `Merge ${branch} into ${base}?`, reason: merged.note, branch })
-          return finish('waiting for you', { reason: merged.note })
-        }
-        return finish('merged', { commit: merged.commit })
+        // No merge and no full run per task: it waits in the queue, and the next batch merges it
+        // with others after one full run (batch-merge.mjs).
+        await serial(() => graph('set', id, 'queued', '--reviewed', reviewed, '--checked', ctx.checked))
+        emit('step-end', { task: id, step: step.id, result: 'queued', note: reviewed === 'task' ? 'waits for the next batch merge' : 'waits for the next batch merge; reviewed with its feature at converge' })
+        return finish('queued', { reason: 'waits for the next batch merge' })
       }
 
       const edge = nextEdge(workflow, step.id, outcome)
@@ -439,6 +550,18 @@ async function main() {
       step = workflow.steps.find((s) => s.id === edge.to)
     }
     return finish('done')
+
+    // After a reviewer: the task's branch checked out at `commit` again, and any file it wrote gone.
+    // Says what it undid. (It may have moved the branch, or left it for another commit.)
+    async function putBack(commit) {
+      const at = async (...args) => (await run('git', args, { cwd: wt })).stdout.trim()
+      const moved = (await at('rev-parse', `refs/heads/${branch}`)) !== commit || (await at('rev-parse', 'HEAD')) !== commit || (await at('symbolic-ref', '--short', 'HEAD')) !== branch
+      const dirty = await at('status', '--porcelain')
+      if (!moved && !dirty) return null
+      await at('checkout', '-q', '-f', '-B', branch, commit)
+      await at('clean', '-fdq')
+      return `it ${moved ? 'committed to the branch' : 'changed files'}; the changes were discarded`
+    }
 
     // Another attempt, with the findings in the task's notes, or blocked once attempts run out.
     async function retry(failed) {
@@ -451,128 +574,56 @@ async function main() {
       say(`» ${id}: back to the builder (attempt ${ctx.attempt})`)
       return true
     }
-  }
 
-  const mergeTask = (id, title, branch, wt) => serial(() => mergeBranch(id, title, branch, wt, 'Built and reviewed by the workflow'))
-
-  /* --- converge: check finished features against their whole spec (converge.mjs) ------- */
-  // Returns how many gap tasks it made. Each check runs the spec reviewer through runAgent, so its
-  // cost counts toward the run and a usage limit stops it like any other agent.
-  // A task's spec: comes from a task file, which converge itself writes from model output: only
-  // a markdown file inside the project is read, or later marked built.
-  const specPath = (file) => {
-    const p = resolve(ROOT, file)
-    return p.startsWith(ROOT + sep) && p.endsWith('.md') ? p : null
-  }
-
-  async function convergeRound(only = null) {
-    const dir = join(ROOT, 'harness', 'graph')
-    const files = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
-    const tasks = files.map((f) => parseFrontmatter(readFileSync(join(dir, f), 'utf8'), f).data)
-    const specs = {}
-    for (const t of tasks) {
-      const s = specOf(t)
-      if (!s || s in specs) continue
-      const { file, anchor } = splitSpec(s)
-      const path = specPath(file)
-      const text = path && existsSync(path) ? readFileSync(path, 'utf8') : null
-      specs[s] = featureText(text, anchor)
-      if (text != null && specs[s] == null) say(`» converge: ${s}: no heading matches #${anchor}, so its tasks are not checked`)
+    // The runner itself is being stopped: the step was cut off, not failed. The task goes back to
+    // todo with its attempts and branch as they are, so the next run takes it up again.
+    async function stopTask(at, stepCost = 0) {
+      emit('step-end', { task: id, step: at.id, agent: at.agent, result: 'stopped', note: 'the runner was stopped', cost_usd: stepCost })
+      await serial(() => graph('set', id, 'todo', '--notes', `Stopped at ${at.label.toLowerCase()} when the workflow runner was stopped; attempt ${ctx.attempt} not counted.`))
+      return finish('stopped', { reason: 'the runner was stopped' })
     }
-    const stateFile = join(ROOT, 'harness', 'converge.json')
-    const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
-    const { check, stuck } = featuresToCheck(tasks, specs, state, conv.max_rounds, only)
-    for (const s of stuck) say(`» converge: ${s} did not converge after ${conv.max_rounds} rounds — needs a person`)
-    let made = 0
-    for (const f of check) {
-      if (stopNew === 'usage') break
-      const id = `converge-${basename(f.spec).replace('.md', '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 60).replace(/-+$/, '')
-      // A throwaway checkout of the base branch: the reviewer reads it and may run the tests, and
-      // anything it writes there is thrown away with it.
-      const wt = join(ROOT, 'harness', '.worktrees', id)
-      await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
-      const brief = [f.spec.includes('#')
-        ? `TASK ${id}: check the section \`${f.spec}\` (only that heading's section) against the code on \`${base}\`. If it has a **Settled** block, check only the settled lines; its Replaced and Open lines are not requirements.`
-        : `TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
-        `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
-        ...f.tasks.map((t) => `- \`${t.id}\`: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`)].join('\n')
-      const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, notePath: join(runDir, 'notes', `${id}.md`), designPath: join(runDir, 'notes', `${id}-design.md`) }
-      say(`» converge: ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec`)
-      let res
-      try {
-        res = await runAgent({ id: 'converge', agent: conv.agent, model: conv.model, label: 'Check the feature against its spec' }, ctx)
-      } finally {
-        await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
-      }
-      cost += res.cost
-      if (res.usage) { stopNew = 'usage'; emit('converge', { spec: f.spec, result: 'usage limit' }); break }
-      const verdict = parseConvergence(res.text)
-      if (!verdict) {
-        say(`✗ converge: ${f.spec}: the spec reviewer gave no verdict; nothing changed`)
-        emit('converge', { spec: f.spec, result: 'no verdict', note: clip(res.text, 200), cost_usd: res.cost })
-        continue
-      }
-      const taken = [...tasks.map((t) => t.id), ...files.map((x) => x.slice(0, -3))]
-      const gaps = verdict.converged ? [] : gapTasks(verdict, f.spec, taken, f.tasks[0]?.phase)
-      const written = gaps.map(({ task, body }) => {
-        const file = join('harness', 'graph', `${task.id}.md`)
-        writeFileSync(join(ROOT, file), serialize(task, body))
-        tasks.push(task)
-        files.push(`${task.id}.md`)
-        return file
-      })
-      // A gap file the schema refuses would stop every later `graph next`: take the round back.
-      if (written.length && (await graph('validate')).code !== 0) {
-        for (const file of written) unlinkSync(join(ROOT, file))
-        say(`✗ converge: ${f.spec}: the gap tasks failed the graph check; none were kept`)
-        emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
-        continue
-      }
-      // A converged sheet area: its settled lines are built, so they get their built: mark.
-      // The key is saved for the marked text, or the next round would see a changed area and check it again.
-      let key = f.key
-      const { file: specFile, anchor } = splitSpec(f.spec)
-      const specAt = specPath(specFile)
-      if (!gaps.length && anchor && specAt && existsSync(specAt)) {
-        const head = (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim()
-        const before = readFileSync(specAt, 'utf8')
-        const after = markBuilt(before, anchor, head)
-        if (after !== before) {
-          writeFileSync(specAt, after)
-          written.push(specFile)
-          key = featureKey(featureText(after, anchor), f.tasks.map((t) => t.id))
-        }
-      }
-      const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
-      state[f.spec] = { key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
-      writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
-      const paths = [join('harness', 'converge.json'), ...written]
-      await serial(async () => {
-        await run('git', ['add', '--', ...paths])
-        await run('git', ['commit', '-qm', `converge(${basename(f.spec).replace('.md', '')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
-      })
-      made += gaps.length
-      emit('converge', { spec: f.spec, result: gaps.length ? 'gaps' : 'converged', gaps: gaps.map((g) => g.task.id), cost_usd: res.cost })
-      say(`» converge: ${f.spec}: ${gaps.length ? `${gaps.length} gap(s), new tasks ${gaps.map((g) => g.task.id).join(', ')}` : 'converged'}`)
-    }
-    return made
   }
 
   if (convergeOnly) {
-    const made = await convergeRound(onlySpec)
+    const made = await convergeRound(onlySpec, converging)
     raw('')
     raw(`converge: ${made} new task(s)`)
     emit('run-end', { result: `converge: ${made} new task(s)`, tasks: 0, cost_usd: Math.round(cost * 100) / 100 })
     return
   }
 
-  /* --- the loop: start what is ready, wait for something to finish, repeat ------- */
+  /* --- the loop: start what is ready, merge the queue in batches, repeat ------- */
+  const overloaded = loadGate({ max: settings.max_load_per_core, say })
+  const BATCH = Symbol('batch') // the running batch merge's key in `active`, beside the tasks'
+  // When each queued task joined the queue: the time of the commit that queued it.
+  const queuedAt = async (id) => 1000 * Number((await run('git', ['log', '-1', '--format=%ct', '--', join('harness', 'graph', `${id}.md`)])).stdout.trim())
+  const startBatch = (ids) => runBatch(ids, {
+    root: ROOT, base, minutes, groups: agentGroups, lock: serial, say, emit,
+    // The full run gets packages of its own: a builder could have written inside a shared install.
+    prepare: (wt) => prepareWorktree('batch', wt, { main: ROOT, settings, own: true, say }),
+    // The demo's batch merges for real but runs no suite.
+    suite: simulate ? async () => ({ ok: true, stdout: '', stderr: '' }) : null,
+  })
+    .then(async (r) => {
+      const worktrees = readdirSync(join(ROOT, 'harness', '.worktrees')).map((d) => join(ROOT, 'harness', '.worktrees', d))
+      const gone = prunePackages(ROOT, worktrees)
+      if (gone.length) say(`» packages: removed ${gone.length} shared install(s) no worktree uses`)
+      return r
+    })
+    .catch((err) => { say(`✗ batch: ${err.message}`); emit('batch-end', { result: 'failed', reason: clip(err.message, 200) }) })
+    .finally(() => active.delete(BATCH))
+
   let reason = null
+  const crashed = new Set() // tasks the runner itself failed on in this run
   for (;;) {
     if (!stopNew && started >= settings.max_tasks_per_run) stopNew = 'limit'
     if (!stopNew && cost >= (settings.max_cost_usd_per_run ?? Infinity)) stopNew = 'spend'
     const next = JSON.parse((await graph('next', '--all')).stdout || '{}')
-    for (const id of pickTasks({ ready: next.ready ?? [], active: [...active.keys()], settings, started, stopNew })) {
+    const tasks = [...active.keys()].filter((k) => k !== BATCH)
+    const waiting = (next.ready ?? []).filter((id) => !active.has(id))
+    // Read the load only when a task could start, so a run with nothing to start never holds.
+    const held = !stopNew && waiting.length > 0 && overloaded()
+    for (const id of pickTasks({ ready: next.ready ?? [], active: tasks, settings, started, stopNew, overloaded: held })) {
       started += 1
       let slot = 1
       while (slots.has(`w${slot}`)) slot += 1
@@ -582,50 +633,54 @@ async function main() {
       active.set(id, runTask(id, `w${slot}`)
         .catch(async (err) => {
           // A crash in the runner itself: the task goes back to the queue with the error in its
-          // notes, so it is not left in doing with nobody working on it.
+          // notes, so it is not left in doing with nobody working on it. A second time it is
+          // blocked: the same task would be picked again at once, and fail again, for ever.
+          const to = crashed.has(id) ? 'blocked' : 'todo'
+          crashed.add(id)
           say(`✗ ${id}: ${err.message}`)
           emit('task-end', { task: id, result: 'failed', reason: clip(err.message, 200) })
           await serial(async () => {
-            await graph('set', id, 'todo', '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
+            await graph('set', id, to, '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
             await run('git', ['commit', '-qm', `workflow(${id}): runner error`, '--', join('harness', 'graph', `${id}.md`)])
           }).catch(() => {})
           return 'failed'
         })
         .finally(() => { active.delete(id); slots.delete(`w${slot}`) }))
     }
+    const queued = next.queued ?? []
+    if (!stopping && !active.has(BATCH) && queued.length) {
+      const since = new Map(await Promise.all(queued.map(async (id) => [id, await queuedAt(id)])))
+      const order = [...queued].sort((a, b) => since.get(a) - since.get(b))
+      // Idle: no task running and none started, so the queue is what everything waits on.
+      const idle = ![...active.keys()].some((k) => k !== BATCH)
+      if (batchDue({ queued: order, oldestAt: since.get(order[0]), now: Date.now(), size: settings.batch.size, everyMs: settings.batch.every_minutes * 60_000, overloaded: overloaded(), idle })) {
+        active.set(BATCH, startBatch(order.slice(0, settings.batch.size)))
+      }
+    }
+    // Wake each minute while new tasks are held by the load, or the queue waits for its batch.
+    const hold = held || (!active.has(BATCH) && queued.length > 0 && !stopping)
+    if (!active.size && hold) { await sleep(LOAD_RECHECK_MS); continue }
     if (!active.size) {
       // Nothing running and nothing stopped the run (a usage, spend or task cap ends it as before):
       // check finished features against their specs, and start their gap tasks.
-      if (conv.when === 'on-feature-done' && !stopNew && (await convergeRound()) > 0 && !stopNew) continue
-      if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
+      if (conv.when === 'on-feature-done' && !stopNew && (await convergeRound(null, converging)) > 0 && !stopNew) continue
+      if (stopNew === 'stopped') reason = '── the runner was stopped ──'
+      else if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
       else if (stopNew === 'spend') reason = `── reached the run's spend limit ($${settings.max_cost_usd_per_run}) ──`
       else if (stopNew === 'limit') reason = '── reached iteration cap ──'
       else if (next.done) reason = 'every task is done — stopping.'
       else reason = 'nothing left for the agent — stopping.'
       break
     }
-    await Promise.race(active.values())
+    await Promise.race([...active.values(), ...(hold ? [sleep(LOAD_RECHECK_MS)] : [])])
   }
   raw('')
   raw(reason)
   emit('run-end', { result: reason.replace(/[─\s]+$|^[─\s]+/g, ''), tasks: started, cost_usd: Math.round(cost * 100) / 100 })
 }
 
-// Merge a task's branch into the checked-out base branch and mark the task done in the same
-// commit. Used by the runner and by approve.mjs.
-export async function mergeBranch(id, title, branch, wt, how) {
-  const m = await run('git', ['merge', '--no-ff', '--no-commit', branch])
-  if (!m.ok) { await run('git', ['merge', '--abort']); return { ok: false, note: `merge failed: ${clip(m.stdout + m.stderr, 300)}` } }
-  await graph('set', id, 'done')
-  await run('git', ['add', join('harness', 'graph', `${id}.md`)])
-  const c = await run('git', ['commit', '-qm', `task(${id}): ${title}`, '-m', `${how} on ${branch}.`])
-  if (!c.ok) { await run('git', ['merge', '--abort']); return { ok: false, note: `commit failed: ${clip(c.stderr, 300)}` } }
-  if (existsSync(wt)) await run('git', ['worktree', 'remove', '--force', wt])
-  await run('git', ['branch', '-D', branch])
-  return { ok: true, commit: (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim() }
-}
-
 // Real paths on both sides: macOS reaches the temp folder through /var, a link to /private/var.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((err) => { console.error(`✗ ${err.stack ?? err.message}`); process.exit(1) })
+  // Exit once the run has ended: a minute's wake-up timer from the last wait must not hold it open.
+  main().then(() => process.exit(0), (err) => { console.error(`✗ ${err.stack ?? err.message}`); process.exit(1) })
 }

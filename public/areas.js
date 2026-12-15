@@ -69,7 +69,7 @@ export function areaOptions(tasks, areas = {}, keep = '') {
 // as before. Tasks with no line to any shown task go in rows below them, so a long list of loose
 // tasks reads as a block instead of one tall column.
 
-const RANK = { approve: 0, review: 1, doing: 2, ready: 3, todo: 4, blocked: 5, done: 6, dropped: 7 }
+const RANK = { approve: 0, queued: 1, review: 1, doing: 2, ready: 3, todo: 4, blocked: 5, done: 6, dropped: 7 }
 const rankOf = (t) => RANK[t.status === 'todo' && t.ready ? 'ready' : t.status] ?? 4
 
 export const GROUP_GAP = 84 // room between the chains and the rows, for the rows' label

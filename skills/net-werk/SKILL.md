@@ -115,3 +115,38 @@ is unblocked once what it needs is in the specs (`net-werk unblock <root> <task-
 Then start it again. It stops by itself when every task is done, when only human tasks are
 left, or after two iterations without a commit. `net-werk stop <root>` ends it early — only when
 asked; the task in `doing` stays there and the next run resumes it.
+
+## 6. Or run the workflow: several tasks at once
+
+`node harness/bin/workflow.mjs <tasks>` (or ▶ in **workflow** mode) runs the steps in
+`harness/workflow.json` instead of the loop, each task in its own worktree (`wf/<id>`). It is
+built to be fast on a laptop:
+
+- **Once per feature** (the tasks sharing a `spec:`): the researcher, and the designer when a task
+  in it is `ui` or `design`. Notes go to `harness/features/<feature>/` and every builder gets them.
+- **Per task:** one builder, which writes its own tests → the checks, once (the gates and the
+  tests the change can affect, stopped after `checks_timeout_minutes`) → a reviewer only when the
+  task is sensitive (sign-in, personal data, money, keys; those also get the security reviewer),
+  big (`big_task`) or marked `review: task` → queued.
+- **Merging:** queued tasks land in batches after one full suite run, the only run with the
+  `[time-limit]` tests. A failing batch is halved until the task that broke it is found; it goes
+  back to `todo` with the failing test named. The rest of the feature is reviewed once at
+  converge.
+- **Gates that come with it:** `test-edits` refuses changes to existing tests, fixtures, snapshots and
+  golden files (unless the task's `may_edit_tests` lists them on main; a project's `tests.protect`
+  replaces the built-in list of places, so repeat what it still needs) and `time-limit-tags` fails
+  a test that times real elapsed time without `[time-limit]` in its name. A task with
+  `may_edit_tests` gets its own reviewer, and waits until its file is committed.
+- **Waits for a person, always:** a task that changes what checks the work (the harness, `specs/`,
+  `CLAUDE.md`, the test, type or lint setup, `package.json` scripts, the pytest and
+  linter sections of `pyproject.toml`, a script the gates call, or an existing task file), even with
+  `merge: always`. `settings.machinery` adds a project's own paths. Approving a branch that changed
+  since its checks (after a conflict settled by hand, say) runs them again and asks a second time.
+  Give such changes their own small task, so the rest of the graph does not wait on them.
+- **Settings** in `workflow.json`: `max_parallel` (3) and `max_load_per_core` (2) hold new tasks
+  while the machine is busy; `batch.size` and `batch.every_minutes`; `tests.run` / `tests.full`;
+  `packages` (one shared `node_modules` per lockfile; after changing the lockfile in a task, run
+  `node harness/bin/packages.mjs`).
+
+When planning tasks for the workflow, give each a `spec:`, set `review: task` on any that need
+their own reviewer, and list in `may_edit_tests` any existing test the task really must change.

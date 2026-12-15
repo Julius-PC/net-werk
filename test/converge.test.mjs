@@ -4,14 +4,13 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, cpSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { tmpdir } from 'node:os'
-import { fileURLToPath } from 'node:url'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { specOf, featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS, featureText, markBuilt, slugOf } from '../kit/harness/bin/converge.mjs'
+import { writeFileSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { kitRepo, task } from './kit-repo.mjs'
+import { featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS, featureText, markBuilt, slugOf } from '../kit/harness/bin/converge.mjs'
+import { specOf } from '../kit/harness/bin/features.mjs'
 
-const KIT = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit')
 const t = (id, status, spec = 'specs/a.md', phase = 'core') => ({ id, status, spec, phase, title: `Do ${id}`, acceptance: ['it works as described'] })
 
 /* ---------- pure parts --------------------------------------------------------------- */
@@ -99,31 +98,16 @@ test('model text is made safe before it becomes a task file', () => {
 /* ---------- a whole run on a throwaway project --------------------------------------------- */
 
 function project({ gaps = [], maxRounds = 3 } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'net-werk-converge-'))
-  const sh = (cmd, args) => execFileSync(cmd, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-  sh('git', ['init', '-q', '-b', 'main'])
-  sh('git', ['config', 'user.name', 'test'])
-  sh('git', ['config', 'user.email', 'test@net-werk.invalid'])
-  cpSync(join(KIT, 'harness'), join(root, 'harness'), { recursive: true })
-  mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
-  mkdirSync(join(root, 'specs'))
-  writeFileSync(join(root, 'specs', 'a.md'), '# A\n\nLists show an empty state.\n')
-  for (const [id, status, spec] of [['one', 'done', 'specs/a.md'], ['two', 'done', 'specs/a.md'], ['other', 'todo', 'specs/b.md']]) {
-    writeFileSync(join(root, 'harness', 'graph', `${id}.md`),
-      `---\nid: ${id}\ntitle: Do the ${id} part\nphase: core\nstatus: ${status}\nowner: agent\nspec: ${spec}\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
-  }
-  const w = JSON.parse(readFileSync(join(root, 'harness', 'workflow.json'), 'utf8'))
-  w.settings.converge.max_rounds = maxRounds
-  w.simulate = { step_ms: 10, converge_gaps: gaps }
-  writeFileSync(join(root, 'harness', 'workflow.json'), JSON.stringify(w))
-  writeFileSync(join(root, '.gitignore'), 'harness/.loop.log\nharness/runs/\nharness/.worktrees/\n')
-  sh('git', ['add', '-A'])
-  sh('git', ['commit', '-qm', 'start'])
-  const workflow = (...args) => spawnSync('node', ['harness/bin/workflow.mjs', ...args], { cwd: root, encoding: 'utf8', timeout: 90000 })
-  const status = (id) => readFileSync(join(root, 'harness', 'graph', `${id}.md`), 'utf8').match(/^status: (\S+)/m)[1]
-  const setDone = (id) => spawnSync('node', ['harness/bin/graph.mjs', 'set', id, 'done'], { cwd: root, encoding: 'utf8' })
-  const state = () => JSON.parse(readFileSync(join(root, 'harness', 'converge.json'), 'utf8'))
-  return { root, sh, workflow, status, setDone, state }
+  const r = kitRepo({
+    'specs/a.md': '# A\n\nLists show an empty state.\n',
+    'harness/graph/one.md': task('one', { status: 'done', spec: 'specs/a.md' }),
+    'harness/graph/two.md': task('two', { status: 'done', spec: 'specs/a.md' }),
+    'harness/graph/other.md': task('other', { spec: 'specs/b.md' }),
+  }, { workflow: (w) => { w.settings.converge.max_rounds = maxRounds; w.simulate = { step_ms: 10, converge_gaps: gaps }; return w } })
+  const workflow = (...args) => spawnSync('node', ['harness/bin/workflow.mjs', ...args], { cwd: r.root, encoding: 'utf8', timeout: 90000 })
+  const setDone = (id) => spawnSync('node', ['harness/bin/graph.mjs', 'set', id, 'done'], { cwd: r.root, encoding: 'utf8' })
+  const state = () => JSON.parse(readFileSync(join(r.root, 'harness', 'converge.json'), 'utf8'))
+  return { ...r, workflow, setDone, state }
 }
 
 test('converge by hand: a feature that matches its spec is recorded once and not checked again', () => {

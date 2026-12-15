@@ -169,3 +169,13 @@ test('the toolbar wraps in a narrow canvas instead of squeezing its controls', (
   const app = readFileSync(join(PUBLIC, 'app.js'), 'utf8')
   assert.match(app, /new ResizeObserver\(placeStats\)\.observe\(document\.querySelector\('\.toolbar'\)\)/, 'the box moves when the toolbar wraps')
 })
+
+test('every task status has its own colour: a readable pill, and a frame and badge for a queued task', () => {
+  const css = readFileSync(join(PUBLIC, 'style.css'), 'utf8')
+  const { properties } = JSON.parse(readFileSync(join(PUBLIC, '..', 'kit', 'harness', 'schema', 'task.schema.json'), 'utf8'))
+  // A pill's text is dark: with no background of its own it cannot be read on the dark theme.
+  for (const s of properties.status.enum) assert.match(css, new RegExp(`\\.pill\\.${s}\\b[^{]*\\{[^}]*background`), `.pill.${s} has a background`)
+  // Queued is teal, as in the progress bar. Without these it looked like a builder at work.
+  assert.match(css, /\.node\.queued \.frame[^{]*\{[^}]*var\(--review\)/)
+  assert.match(css, /\.role-queued[^{]*\{[^}]*var\(--review-fill\)/)
+})

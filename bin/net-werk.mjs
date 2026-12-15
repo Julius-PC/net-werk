@@ -200,7 +200,7 @@ function serve(port, readOnly) {
       const root = bySlug(decodeURIComponent(decide[1]), url.searchParams.get('wt'))
       if (!root) return json(res, 404, { error: 'no such project' })
       try {
-        return json(res, 200, decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
+        return json(res, 200, await decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
       } catch (err) {
         return json(res, err.status ?? 500, { error: err.message })
       }
@@ -505,8 +505,8 @@ function copyKit(root) {
   mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
   mkdirSync(join(root, 'specs'), { recursive: true })
   copy(kit, join(root, 'harness'))
-  // The agents the workflow runs (planner, researcher, designer, test writer, builder, reviewer,
-  // security reviewer) go where Claude Code looks for them, so they also work in your own sessions.
+  // The agents the workflow runs (planner, researcher, designer, builder, reviewer, security
+  // reviewer, spec reviewer) go where Claude Code looks for them, so they also work in your own sessions.
   mkdirSync(join(root, '.claude', 'agents'), { recursive: true })
   copy(join(HERE, '..', 'kit', 'claude', 'agents'), join(root, '.claude', 'agents'))
   const ignore = join(root, '.gitignore')
@@ -514,6 +514,7 @@ function copyKit(root) {
     ['harness/.loop.log', "the loop's live log, tailed by net-werk"],
     ['harness/runs/', "the workflow's run events, agent logs and research notes"],
     ['harness/.worktrees/', 'one git worktree per task the workflow is building'],
+    ['harness/.packages/', 'one package install per lockfile, shared by the task worktrees'],
   ]) {
     const ignored = existsSync(ignore) ? readFileSync(ignore, 'utf8') : ''
     if (ignored.split('\n').includes(path)) continue

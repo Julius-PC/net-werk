@@ -9,7 +9,8 @@
 //   node harness/bin/graph.mjs brief <id>    one task's brief
 //   node harness/bin/graph.mjs status        where the build is
 //   node harness/bin/graph.mjs set <id> <status> [--notes "..."] [--claim <slot>] [--branch <b>]
-//                                          [--attempts <n>] [--sensitive "why"]
+//                                          [--attempts <n>] [--sensitive "why"] [--reviewed task|feature]
+//                                          [--checked <commit>]
 //                                          status 'dropped' = superseded, not done; needs --notes
 //   node harness/bin/graph.mjs mermaid       graph as a mermaid diagram
 
@@ -65,7 +66,7 @@ export function parseFrontmatter(raw, file) {
 const unquote = (s) => s.replace(/^["'](.*)["']$/, '$1')
 
 export function serialize(task, body) {
-  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'decision', 'depends_on', 'spec', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'notes']
+  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'decision', 'depends_on', 'spec', 'review', 'may_edit_tests', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'reviewed', 'checked', 'notes']
   const lines = ['---']
   for (const key of order) {
     const value = task[key]
@@ -225,7 +226,8 @@ function cmdNext({ tasks, byId, problems }, all) {
       ready: ready.filter((t) => t.owner === 'agent').sort(byPriority).map((t) => t.id),
       human: ready.filter((t) => t.owner === 'human').map((t) => t.id),
       blocked: tasks.filter((t) => t.status === 'blocked').map((t) => t.id),
-      in_progress: tasks.filter((t) => ['doing', 'review', 'approve'].includes(t.status)).map((t) => t.id),
+      in_progress: tasks.filter((t) => ['doing', 'review', 'approve', 'queued'].includes(t.status)).map((t) => t.id),
+      queued: tasks.filter((t) => t.status === 'queued').map((t) => t.id),
       claimed: tasks.filter((t) => (t.status === 'doing' || t.status === 'review') && t.claimed_by).map((t) => t.id),
       done: tasks.every((t) => t.status === 'done' || t.status === 'dropped'),
     }))
@@ -268,6 +270,7 @@ function brief(task, header) {
     task.spec ? `spec:    ${task.spec}  <- read this first` : null,
     task.verify ? `verify:  ${task.verify}` : null,
     task.artifacts?.length ? `expects: ${task.artifacts.join(', ')}` : null,
+    task.may_edit_tests?.length ? `may edit these existing tests: ${task.may_edit_tests.join(', ')}` : null,
     '',
     'Acceptance:',
     ...task.acceptance.map((a) => `  - ${a}`),
@@ -280,7 +283,7 @@ function brief(task, header) {
 }
 
 function cmdStatus({ tasks, byId, problems }) {
-  const icon = { done: '●', doing: '◐', review: '◑', approve: '◎', todo: '○', blocked: '✗', dropped: '⊘' }
+  const icon = { done: '●', doing: '◐', review: '◑', approve: '◎', queued: '◒', todo: '○', blocked: '✗', dropped: '⊘' }
   // Phases in the order they first appear, so any phase names work.
   const order = [...new Set(tasks.map((t) => t.phase ?? 'other'))]
 
@@ -304,7 +307,7 @@ function cmdStatus({ tasks, byId, problems }) {
 }
 
 function cmdSet({ tasks, byId }, id, status, flags) {
-  const { notes, claim, branch, attempts, sensitive } = flags
+  const { notes, claim, branch, attempts, sensitive, reviewed, checked } = flags
   const task = byId.get(id)
   if (!task) throw new Error(`no such task: ${id}`)
   if (!SCHEMA.properties.status.enum.includes(status)) {
@@ -328,6 +331,10 @@ function cmdSet({ tasks, byId }, id, status, flags) {
   if (branch) rest.branch = branch
   if (attempts !== null && attempts !== undefined) rest.attempts = Number(attempts)
   if (sensitive) rest.sensitive = sensitive
+  if (reviewed) rest.reviewed = reviewed
+  // The commit that passed its checks; work that starts again has none.
+  if (checked) rest.checked = checked
+  if (status === 'todo' || status === 'doing') delete rest.checked
   if (status === 'todo') delete rest.sensitive
   writeFileSync(_file, serialize(rest, _body))
   console.log(`${id}: ${status}${notes ? ` (${notes})` : ''}`)
@@ -335,7 +342,7 @@ function cmdSet({ tasks, byId }, id, status, flags) {
 
 // `--notes` takes every word up to the next flag, so notes need no quoting from a shell script.
 function parseFlags(args) {
-  const names = ['notes', 'claim', 'branch', 'attempts', 'sensitive']
+  const names = ['notes', 'claim', 'branch', 'attempts', 'sensitive', 'reviewed', 'checked']
   const flags = {}
   let key = null
   for (const a of args) {
@@ -348,7 +355,7 @@ function parseFlags(args) {
 }
 
 function cmdMermaid({ tasks }) {
-  const style = { done: ':::done', doing: ':::doing', review: ':::doing', approve: ':::doing', blocked: ':::blocked', dropped: ':::dropped', todo: '' }
+  const style = { done: ':::done', doing: ':::doing', review: ':::doing', approve: ':::doing', queued: ':::doing', blocked: ':::blocked', dropped: ':::dropped', todo: '' }
   console.log('```mermaid\ngraph TD')
   for (const t of tasks) {
     console.log(`  ${t.id}["${t.title}"]${style[t.status]}`)

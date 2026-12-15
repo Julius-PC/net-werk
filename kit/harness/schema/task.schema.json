@@ -37,11 +37,12 @@
         "doing",
         "review",
         "approve",
+        "queued",
         "done",
         "blocked",
         "dropped"
       ],
-      "description": "doing is a lock. Without claimed_by, at most one task may be 'doing' (the single loop). The workflow runner may hold several, each with claimed_by naming its slot. review = built on its branch, being checked. approve = passed its checks, waiting for a person to merge it. dropped = superseded by a change of direction: terminal, but NOT done — nothing may depend on a dropped task, and notes must say what replaced it."
+      "description": "doing is a lock. Without claimed_by, at most one task may be 'doing' (the single loop). The workflow runner may hold several, each with claimed_by naming its slot. review = built on its branch, being checked. approve = passed its checks, waiting for a person to merge it. queued = checked (and reviewed when it needed it), waiting for the next batch merge, which runs the full suite once for the whole batch. dropped = superseded by a change of direction: terminal, but NOT done — nothing may depend on a dropped task, and notes must say what replaced it."
     },
     "owner": {
       "type": "string",
@@ -92,6 +93,21 @@
       "type": "string",
       "description": "Path to the spec section this task implements. Tasks without a spec tend to drift."
     },
+    "review": {
+      "type": "string",
+      "enum": [
+        "task"
+      ],
+      "description": "Set by the planner: 'task' gives this task its own reviewer even when it is small and touches nothing sensitive. Otherwise only sensitive or big tasks get one, and the rest are reviewed together with their feature at converge."
+    },
+    "may_edit_tests": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Set by the planner: existing test files this task may change or delete, because the behaviour they pin changes on purpose. The test-edits gate refuses an edit to any other existing test. Read from the base branch, so a builder cannot grant it to itself."
+    },
     "notes": {
       "type": "string",
       "description": "Discoveries from the attempt: why it was harder than expected, what the next task needs to know."
@@ -115,8 +131,23 @@
       "type": "string",
       "description": "Set by the workflow runner from the security review: why a person should approve this task before it is merged."
     },
+    "checked": {
+      "type": "string",
+      "description": "Set by the workflow runner: the commit of the task's branch that passed its checks. The batch merge merges exactly that commit."
+    },
+    "reviewed": {
+      "type": "string",
+      "enum": [
+        "task",
+        "feature"
+      ],
+      "description": "Set by the workflow runner: 'task' when this task had its own reviewer; 'feature' when it is left for the one review of its feature at converge."
+    },
     "decision": {
-      "type": ["integer", "string"],
+      "type": [
+        "integer",
+        "string"
+      ],
       "pattern": "^([0-9]+|none: .+)$",
       "description": "For a task that waits on a person (approve, blocked, or owner human and not done): the number of the row for its question on the project's decision board, or 'none: <why>' when it waits on something else."
     }
