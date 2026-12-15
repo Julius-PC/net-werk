@@ -106,17 +106,20 @@ project (it never overwrites existing files):
 | `bin/verify.mjs` | the gates every task must pass — add your tests, build and checks |
 | `schema/task.schema.json` | what a task file may contain |
 | `prompts/build.md`, `plan.md` | what one iteration does, and how the graph is re-derived from the specs |
-| `workflow.json`, `bin/workflow.mjs` | the agent workflow: several tasks at once, each through research, design (UI tasks only), tests, build, gates, review and security review (below) |
+| `workflow.json`, `bin/workflow.mjs` | the agent workflow: several tasks at once; research and design once per feature, then per task one builder and one checks run, a reviewer only for sensitive or big tasks, and a batched merge (below) |
+| `bin/checks.mjs`, `bin/batch-merge.mjs` | the checks run once per task, with a time limit that stops every process it started; the merge queue, which lands tasks in batches after one full suite run and halves a failing batch to find the task that broke it |
+| `bin/affected-tests.mjs`, `bin/test-rules.mjs` | which tests a task's change can affect (the full suite when unsure); the gates that refuse edits to existing tests and clock tests missing the `[time-limit]` tag |
+| `bin/packages.mjs`, `bin/settings.mjs` | one shared package install for every task worktree with the same lockfile; the workflow's settings and their defaults |
 | `bin/approve.mjs` | merge a task the workflow left waiting for you, or send it back with a note |
 
 `init` also copies seven agents into `.claude/agents/`, where Claude Code finds them in your own
-sessions too: `planner`, `researcher`, `designer`, `test-writer`, `builder`, `reviewer` and
-`security-reviewer`. Each reads the project's `CLAUDE.md`, so a project's own rules (privacy,
+sessions too: `planner`, `researcher`, `designer`, `builder`, `reviewer`, `security-reviewer` and
+`spec-reviewer`. Each reads the project's `CLAUDE.md`, so a project's own rules (privacy,
 money, licences) reach every agent without changing the kit.
 
 The specs, the tasks, and each project's rules and gates are the plan's to write.
 
-### Agent workflows: several tasks at once, each checked twice
+### Agent workflows: several tasks at once, checked once each
 
 The loop (`loop.sh`) runs one agent per task, one task at a time, and that agent checks its own
 work. The workflow runner (`workflow.mjs`, ▶ in **workflow** mode) runs the steps in
@@ -124,18 +127,18 @@ work. The workflow runner (`workflow.mjs`, ▶ in **workflow** mode) runs the st
 
 | | Loop | Workflow |
 | --- | --- | --- |
-| Tasks at once | one | every ready task, up to `max_parallel` (default 4) |
+| Tasks at once | one | every ready task, up to `max_parallel` (default 3), fewer while the machine is busy (`max_load_per_core`) |
 | Where it builds | the current branch | one git worktree and branch per task (`wf/<id>`) |
-| Agents per task | one | researcher, designer (UI tasks), test writer, builder, reviewer, security reviewer |
-| Who checks the work | the same agent, through the gates | the gates, then a reviewer and a security reviewer that did not write it |
+| Agents per task | one | one builder, which writes its own tests; a reviewer only for sensitive or big tasks, and a security reviewer only for sensitive ones. The researcher and designer (UI features) run once per feature, and the spec reviewer reviews the rest of the feature at converge |
+| Who checks the work | the same agent, through the gates | the checks, once per task: the gates and the tests the change can affect, with a time limit. A gate refuses edits to existing tests. The reviewer reads that result and cannot run the checks again |
 | A failed check | the agent fixes it | the findings go into the task's notes and a new builder tries again, up to `attempts`, then the task is blocked |
-| When it lands | when the agent commits | merged automatically, unless the security reviewer marks it sensitive or the merge conflicts; then it waits in `approve` for you |
+| When it lands | when the agent commits | queued, then merged in batches after one full suite run (with the `[time-limit]` tests); a task that breaks the batch goes back with the failing test named. A task the security reviewer marks sensitive waits in `approve` for you |
 
-Two task statuses come with it: `review` (built on its branch, being checked) and `approve`
-(passed, waiting for you). A step with a `phases` list runs only for tasks in those phases: the
-kit's `design` step runs for `ui` and `design` tasks, and the designer writes a note (layout,
-tokens, components, states, accessibility, what must not change) that the builder follows and
-the reviewer checks. Each run writes `harness/runs/<run>/events.jsonl`; net-werk reads it to
+Three task statuses come with it: `review` (built on its branch, being checked), `approve`
+(passed, waiting for you) and `queued` (passed, waiting for the next merge batch). A feature is
+the tasks that share a `spec:`. Its research note and, when a task in it is `ui` or `design`,
+its design note (layout, tokens, components, states, accessibility, what must not change) are
+written once into `harness/features/<feature>/` and given to every builder in the feature. Each run writes `harness/runs/<run>/events.jsonl`; net-werk reads it to
 show which agent is on which task. Nothing is pushed. `net-werk demo` runs the real runner with
 simulated agents, so you can watch it without calling a model.
 

@@ -5,6 +5,14 @@ Status: **built, first version (2026-10-21).** `kit/harness/bin/workflow.mjs` ru
 own steps in the inspector, and a Graph | Workflow switch). The choices made, against the
 decisions listed at the end:
 
+**Changed 2026-12-14 (the fast loop).** A task took 45 to 90 minutes: about six agents in a row and
+the checks run about three times. Now research and design run once per feature (`feature_steps`,
+notes in `harness/features/<feature>/`); each task gets one builder, which writes its own tests (the
+`test-edits` gate refuses edits to existing tests, so the test writer is gone); the checks run once
+per task and the reviewer reads their result; a task gets its own reviewer only when it is sensitive
+(and then the security reviewer too) or big, and the rest of a feature is reviewed once at converge;
+tasks merge in batches after one full suite run. The rest of this page is the first version.
+
 - **Agents:** six, not three. A researcher (background, and the best way to do the task) and a
   test writer (tests from the acceptance lines, before the build) run before the builder, and a
   security reviewer runs after the reviewer, on every task.
