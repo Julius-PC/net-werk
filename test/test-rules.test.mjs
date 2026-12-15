@@ -163,6 +163,7 @@ test('existing tests and expected results are guarded wherever common tools keep
     'conftest.py', 'pkg/total_test.go', 'src/card.cy.tsx', 'src/foo-test.js', 'src/test.js', 'src/test-a.js',
     'Tests/AppTests/__Snapshots__/a.1.png', 'AppUITests/Login.swift', 'MilaTests/Score.swift', 'Sources/ScoreTests.swift', 'spec/models/user_spec.rb',
     'polls/tests.py', 'src/tests.rs', 'src/foo_test.cc', 'app/FooTest.php', 'src/a.test.vue', 'src/app.e2e-spec.ts', 'unit-tests/a.js', 'golden/a.txt', 'test/cassettes/a.yaml', 'src/out.approved.txt',
+    'Sources/Fixtures/a.json', 'src/TestData/a.xml', 'src/testData/a.xml', 'pkg/test_data/a.csv', 'pkg/test-data/a.csv', 'E2E/login.yaml', 'MyApp.Tests/Helper.cs', 'web-tests/helper.js',
   ]) assert.ok(guarded(p), p)
   for (const p of [
     'src/latest.js', 'src/contest.ts', 'contests/list.js', 'src/Latest.swift', 'src/__generated__/types.ts', 'src/snapshots.ts', 'specs/product.md', 'src/attest.go', 'src/protest.py', 'src/testimonials.tsx',

@@ -16,7 +16,7 @@ export const TEST_FILE = String.raw`\.(test|spec)\.[cm]?[jt]sx?$`
 // languages, test helpers, fixtures, and expected results (snapshots, golden files, screenshots).
 // A false alarm costs a line in may_edit_tests; a miss lets broken code through.
 export const TEST_GUARD = [
-  String.raw`(^|/)([Tt]ests?|[Ss]pec|e2e|cypress|testdata|fixtures|[Gg]olden|cassettes|\w*Tests|(unit|integration|functional|acceptance|smoke|api|ui|e2e)[-_]tests?)/`,
+  String.raw`(^|/)([Tt]ests?|[Ss]pec|[Ee]2[Ee]|cypress|[Tt]est[-_]?[Dd]ata|[Ff]ixtures|[Gg]oldens?|cassettes|[\w.]*Tests|(unit|integration|functional|acceptance|smoke|api|ui|e2e|js|web|playwright)[-_]tests?)/`,
   String.raw`(^|/)__\w*([Tt]ests?|[Ss]napshots?|[Ss]creenshots?|[Mm]ocks?|[Ff]ixtures?)__/`,
   String.raw`\.[cm]?[jt]sx?-snapshots/`, String.raw`\.(snap|snapshot|storyshot|golden|approved\.\w+)$`,
   String.raw`\.(test|spec|cy|e2e|e2e-spec)\.([cm]?[jt]sx?|vue|svelte)$`, String.raw`(^|/)test([-_][^/]*)?\.[cm]?[jt]sx?$`, String.raw`(-test\.[cm]?[jt]s|_test\.[cm]?[jt]sx?)$`,
