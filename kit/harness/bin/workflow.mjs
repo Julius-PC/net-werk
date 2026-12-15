@@ -584,7 +584,7 @@ async function main() {
       if (!moved && !dirty) return null
       await run('git', ['reset', '-q', '--hard', head], { cwd: wt })
       await run('git', ['clean', '-fdq'], { cwd: wt })
-      return `it ${moved ? 'moved the branch' : 'changed files'}; that was undone`
+      return `it ${moved ? 'committed to the branch' : 'changed files'}; the changes were discarded`
     }
 
     // Another attempt, with the findings in the task's notes, or blocked once attempts run out.

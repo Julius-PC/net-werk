@@ -19,6 +19,7 @@ import { fakeClaude } from './fake-claude.mjs'
 import { reviewNeeded, agentArgs, CHECK_COMMANDS, BRANCH_COMMANDS, stepApplies, decideMerge } from '../kit/harness/bin/workflow.mjs'
 import { featureOf, featureNotes } from '../kit/harness/bin/features.mjs'
 import { settingsOf } from '../kit/harness/bin/settings.mjs'
+import { loadWorkflow } from '../lib/project.mjs'
 
 const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
 const settings = settingsOf(WORKFLOW)
@@ -188,6 +189,15 @@ test('the loop end to end: notes once per feature, checks once per task, reviewe
     else assert.deepEqual(dirs, [], `${c.role} ${c.task} gets no folder outside its checkout`)
   }
 
+  // The snapshot other pages read: the feature steps, the batches, and "skipped" for a step that did not run.
+  const snap = loadWorkflow(r.root, [], { running: false })
+  assert.deepEqual(snap.features.map((f) => [f.feature, ...Object.entries(f.steps).map(([k, v]) => `${k}:${v.state}`)]).sort(),
+    [['specs/account.md', 'research:done'], ['specs/list.md', 'research:done', 'design:done']])
+  assert.deepEqual(snap.batches.flatMap((b) => b.merged).sort(), ['list-data', 'list-screen', 'sign-in'])
+  assert.ok(snap.batches.every((b) => b.state === 'done'))
+  assert.equal(snap.instances.find((i) => i.task === 'list-data').steps.review.state, 'skipped')
+  assert.equal(snap.instances.find((i) => i.task === 'sign-in').steps.review.state, 'done')
+
   // Rule 4: only the sensitive task had a reviewer and a security reviewer; the list tasks were
   // reviewed once, with their feature, at converge.
   assert.deepEqual(by('reviewer').map((c) => c.task), ['sign-in'])
@@ -242,6 +252,25 @@ test('a builder may file a new task, but not one that may edit existing tests', 
   assert.equal(r.status('list-screen'), 'approve', 'a file that grants itself may_edit_tests waits for a person')
 })
 
+test('a reviewer may not change code: a file it changed and one it added are discarded, and the event says so', () => {
+  const r = loopRepo()
+  // list-data also changes the harness, so it waits in approve afterwards and its worktree stays to be looked at.
+  const fake = fakeClaude({ harness: ['list-data'], reviewerEdits: ['list-data'] })
+  const runsLog = join(r.root, 'runs.log')
+  writeFileSync(runsLog, '')
+  const run = r.node(['harness/bin/workflow.mjs', '10'], { env: { ...fake.env, RUNS_LOG: runsLog }, timeout: 180000 })
+  assert.equal(run.status, 0, run.stdout + run.stderr)
+  assert.equal(r.status('list-data'), 'approve', run.stdout)
+  const wt = join(r.root, 'harness', '.worktrees', 'list-data')
+  assert.equal(r.sh('git', ['status', '--porcelain'], wt).trim(), '', 'the worktree is clean')
+  assert.ok(!existsSync(join(wt, 'added-by-a-reviewer.txt')))
+  assert.doesNotMatch(readFileSync(join(wt, 'count.mjs'), 'utf8'), /changed by a reviewer/)
+  for (const step of ['review', 'security']) {
+    const end = events(r.root).find((e) => e.event === 'step-end' && e.task === 'list-data' && e.step === step)
+    assert.equal(end.note, 'it changed files; the changes were discarded', step)
+  }
+})
+
 test('a reviewer\'s own commit is undone before the task goes on', () => {
   const r = loopRepo()
   const fake = fakeClaude({ sensitive: ['sign-in'], reviewerCommits: ['sign-in'] })
@@ -253,7 +282,7 @@ test('a reviewer\'s own commit is undone before the task goes on', () => {
   assert.ok(!existsSync(join(r.root, 'reviewer-was-here.txt')), 'the reviewer\'s file never reached main')
   assert.doesNotMatch(r.sh('git', ['log', '--format=%s']), /reviewer: sneaked in/)
   const end = events(r.root).find((e) => e.event === 'step-end' && e.task === 'sign-in' && e.step === 'review')
-  assert.match(end.note, /moved the branch; that was undone/)
+  assert.match(end.note, /committed to the branch; the changes were discarded/)
 })
 
 test('a feature note that is a link to another file is refused, not copied and committed', async () => {
