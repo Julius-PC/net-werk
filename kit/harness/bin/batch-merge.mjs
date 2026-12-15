@@ -13,6 +13,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { runGates, gatesTimedOut, gateFailure, lockDir } from './checks.mjs'
+import { parseFrontmatter } from './graph.mjs'
 import { withLock } from './lock.mjs'
 import { clip, clipEnd, run } from './proc.mjs'
 
@@ -51,10 +52,10 @@ function whatFailed(out) {
 
 /* ---------- git steps the runner and approve.mjs share ------------------------------------- */
 
-/** The merge commit of `branch` in the checkout `cwd`, with task `id` marked done in it. A failed
- *  merge is undone; `files` names the files that clashed. */
-export async function mergeCommit(id, title, branch, how, cwd) {
-  const m = await run('git', ['merge', '--no-ff', '--no-commit', branch], { cwd })
+/** The merge commit of `commit` (from `branch`) in the checkout `cwd`, with task `id` marked done in
+ *  it. A failed merge is undone; `files` names the files that clashed. */
+export async function mergeCommit(id, title, { branch, commit = branch }, how, cwd) {
+  const m = await run('git', ['merge', '--no-ff', '--no-commit', commit], { cwd })
   if (!m.ok) {
     const files = (await run('git', ['diff', '--name-only', '--diff-filter=U'], { cwd })).stdout.split('\n').filter(Boolean)
     await run('git', ['merge', '--abort'], { cwd })
@@ -87,13 +88,15 @@ export async function removeTask(root, branch, wt, { say = () => {} } = {}) {
  * checkout `root`, which has `base` checked out. `lock` serialises git work in the main checkout
  * with the runner's. `prepare(wt)` readies a batch worktree for the gates (packages). `suite(wt)`
  * is the full run; by default verify.mjs --full --time-limits under `minutes`, one full run at a
- * time across the repo. Returns the ids merged, the ids sent back with what failed, and the ids
+ * time across the repo. What merges is the commit that passed the task's checks (`checked:` in its
+ * file), not whatever its branch points at by now; `commits` ({ id: commit }) names another, for an
+ * approval. Returns the ids merged, the ids sent back with what failed, and the ids
  * left queued.
  */
-export async function runBatch(ids, { root, base, minutes, groups = new Set(), graceMs, suite = null, prepare = async () => {}, lock = (f) => f(), say = () => {}, emit = () => {} }) {
+export async function runBatch(ids, { root, base, minutes, commits = {}, groups = new Set(), graceMs, suite = null, prepare = async () => {}, lock = (f) => f(), say = () => {}, emit = () => {} }) {
   const runSuite = suite ?? ((wt) => withLock(lockDir(root), () => runGates(wt, ['--full', '--time-limits'], { minutes, groups, graceMs, env: { HARNESS_BASE: base } }), { task: 'the batch merge', say }))
   const git = (args, cwd = root) => run('git', args, { cwd })
-  const titleOf = (id) => readFileSync(join(root, 'harness', 'graph', `${id}.md`), 'utf8').match(/^title:\s+(.*)$/m)?.[1] ?? id
+  const taskOf = (id) => parseFrontmatter(readFileSync(join(root, 'harness', 'graph', `${id}.md`), 'utf8'), `${id}.md`).data
   const tag = Date.now().toString(36)
   const opened = []
   let n = 0
@@ -109,7 +112,8 @@ export async function runBatch(ids, { root, base, minutes, groups = new Set(), g
     await lock(() => git(['worktree', 'add', '-q', '-b', branch, wt, at]))
     opened.push({ wt, branch })
     for (const id of subset) {
-      const m = await mergeCommit(id, titleOf(id), `wf/${id}`, 'Merged in a batch; the full suite passed on the batch', wt)
+      const task = taskOf(id)
+      const m = await mergeCommit(id, task.title, { branch: `wf/${id}`, commit: commits[id] ?? task.checked }, 'Merged in a batch; the full suite passed on the batch', wt)
       if (!m.ok) {
         const line = `${id} does not merge with ${base} and the tasks before it: ${m.files?.length ? `clash in ${m.files.join(', ')}` : m.note}`
         say(`» batch: ${line}`)

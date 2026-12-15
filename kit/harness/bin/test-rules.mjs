@@ -41,9 +41,12 @@ export function editedTests(root, { base, task, tests }) {
   const guarded = (p) => tests.pattern.test(p) || tests.protect.test(p)
   const touched = new Set()
   // Without rename detection a moved test is a deleted one, which is what matters here.
-  const changes = fields(git(root, ['diff', '--name-status', '--no-renames', '-z', from]))
-  for (let i = 0; i + 1 < changes.length; i += 2) if (changes[i] !== 'A') touched.add(changes[i + 1])
-  const allowed = new Set(mayEditTests(root, base, task))
+  // Both the files on disk and the commit: the commit is what merges, whatever is on disk.
+  for (const to of [[], ['HEAD']]) {
+    const changes = fields(git(root, ['diff', '--name-status', '--no-renames', '-z', from, ...to]))
+    for (let i = 0; i + 1 < changes.length; i += 2) if (changes[i] !== 'A') touched.add(changes[i + 1])
+  }
+  const allowed = new Set(taskOnBase(root, base, task).may_edit_tests ?? [])
   const edited = [...touched].filter((p) => guarded(p) && !allowed.has(p)).sort()
   if (!edited.length) return { ok: true, detail: `no existing test changed${allowed.size ? ` beyond may_edit_tests (${allowed.size})` : ''}`, edited }
   return {
@@ -55,11 +58,11 @@ export function editedTests(root, { base, task, tests }) {
   }
 }
 
-/** The task's may_edit_tests as the base branch has it ([] when the task or the field is missing there). */
-function mayEditTests(root, base, task) {
+/** The task's fields as the base branch has them, which its builder cannot change; {} when it is not there. */
+export function taskOnBase(root, base, task) {
   const text = tryGit(root, ['show', `${base}:harness/graph/${task}.md`])
-  if (!text) return []
-  try { return parseFrontmatter(text, `${task}.md`).data.may_edit_tests ?? [] } catch { return [] }
+  if (!text) return {}
+  try { return parseFrontmatter(text, `${task}.md`).data } catch { return {} }
 }
 
 /* ---------- time-limit-tags --------------------------------------------------------------- */

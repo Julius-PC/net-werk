@@ -10,9 +10,17 @@
 
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { specOf, splitSpec } from './converge.mjs'
 import { parseFrontmatter } from './graph.mjs'
 import { clip, run } from './proc.mjs'
+
+// The feature a task belongs to: its `spec:` as written (a file, or file#section); null when none.
+export const specOf = (task) => (task.spec ? String(task.spec).trim() || null : null)
+
+// A task's spec: as { file, anchor }: anchor is null when the feature is the whole file.
+export const splitSpec = (spec) => {
+  const [file, anchor] = String(spec).split('#')
+  return { file, anchor: anchor || null }
+}
 
 /** The feature a task belongs to: its spec: and a folder-safe name for its notes. Null without a spec. */
 export function featureOf(task) {

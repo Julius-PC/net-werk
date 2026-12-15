@@ -73,6 +73,21 @@ test('a passing batch lands on main by fast-forward with one full run, and the m
   assert.equal(r.sh('git', ['worktree', 'list']).trim().split('\n').length, 1, 'only the main checkout is left')
 })
 
+test('a batch merges the commit that passed the checks, not what the branch points at by now', async () => {
+  const r = queuedRepo(['a'])
+  const wt = join(r.root, 'harness', '.worktrees', 'a')
+  const checked = r.sh('git', ['rev-parse', 'HEAD'], wt).trim()
+  r.node(['harness/bin/graph.mjs', 'set', 'a', 'queued', '--checked', checked])
+  r.sh('git', ['commit', '-qam', 'queued'])
+  write(join(wt, 'src', 'late.txt'), 'committed after the checks\n')
+  r.sh('git', ['add', '-A'], wt)
+  r.sh('git', ['commit', '-qm', 'sneaked in'], wt)
+  const res = await runBatch(['a'], { root: r.root, base: 'main', suite: async () => ({ ok: true, stdout: '', stderr: '' }) })
+  assert.deepEqual(res.merged, ['a'])
+  assert.ok(existsSync(join(r.root, 'src', 'a.txt')))
+  assert.ok(!existsSync(join(r.root, 'src', 'late.txt')), 'the later commit did not reach main')
+})
+
 test('the task that breaks the batch goes back to todo with the failing test named; the rest land', async () => {
   const r = queuedRepo(['a', 'b', 'c'])
   const suite = async (wt) => existsSync(join(wt, 'src', 'b.txt'))
@@ -113,6 +128,8 @@ test('the default batch suite is verify.mjs --full --time-limits, and only it ru
   // A task's checks step, by contrast, leaves them out.
   const wt = r.worktree('later')
   write(join(wt, 'note.txt'), 'x\n')
+  r.sh('git', ['add', '-A'], wt)
+  r.sh('git', ['commit', '-qm', 'build(later): a note'], wt)
   const c = await checksStep({ wt, base: 'main', task: 'later', tests: testsOf(projectSettings(r.root)), minutes: 2 })
   assert.equal(c.outcome, 'pass', c.output)
   const last = readFileSync(join(r.root, log), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
@@ -162,7 +179,9 @@ test('gates past the time limit are stopped with every process they started, and
   for (let i = 0; i < 20 && alive; i++) { try { process.kill(pid, 0); await new Promise((s) => setTimeout(s, 100)) } catch { alive = false } }
   assert.equal(alive, false, 'the gate\'s own child was stopped too')
   assert.equal(groups.size, 0)
-  const step = await checksStep({ wt: r.root, base: 'main', task: 'a', tests: testsOf(projectSettings(r.root)), minutes: 0.02, graceMs: 200 })
+  r.sh('git', ['add', '-A'])
+  r.sh('git', ['commit', '-qm', 'a gate that never ends'])
+  const step = await checksStep({ wt: r.worktree('a'), base: 'main', task: 'a', tests: testsOf(projectSettings(r.root)), minutes: 0.02, graceMs: 200 })
   assert.equal(step.outcome, 'fail')
   assert.match(step.findings, /ran over 0.02 minutes and were stopped/)
 })

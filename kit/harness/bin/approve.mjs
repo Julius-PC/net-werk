@@ -57,8 +57,13 @@ if (flag === '--send-back') {
   if (branch !== `wf/${id}`) fail(`${id} is on ${branch}; approve merges wf/${id} only`)
   const settings = projectSettings(ROOT)
   const base = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim()
+  // A person decides on the branch as it is now (they may have settled a conflict on it by hand), so
+  // that commit is what merges; commits made since its checks are named.
+  const tip = execFileSync('git', ['rev-parse', branch], { encoding: 'utf8' }).trim()
+  const checked = file.match(/^checked:\s*(\S+)/m)?.[1]
+  if (checked && checked !== tip) console.log(`» ${branch} has changed since its checks passed (${checked.slice(0, 7)}, now ${tip.slice(0, 7)})`)
   const res = await runBatch([id], {
-    root: ROOT, base, minutes: settings.checks_timeout_minutes, say: (l) => console.log(l),
+    root: ROOT, base, commits: { [id]: tip }, minutes: settings.checks_timeout_minutes, say: (l) => console.log(l),
     prepare: (wt) => prepareWorktree(id, wt, { main: ROOT, settings, own: true, say: (l) => console.log(l) }),
   })
   if (!res.merged.length) fail(`${id} was not merged: ${res.sentBack[0]?.failing.join('; ') ?? 'the base kept moving; approve it again'}`)

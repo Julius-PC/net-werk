@@ -16,10 +16,12 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, readdi
 import { join } from 'node:path'
 import { kitRepo, task, KIT } from './kit-repo.mjs'
 import { fakeClaude } from './fake-claude.mjs'
-import { reviewNeeded, agentArgs, CHECK_COMMANDS, BRANCH_COMMANDS, stepApplies, decideMerge } from '../kit/harness/bin/workflow.mjs'
+import { agentArgs, CHECK_COMMANDS, BRANCH_COMMANDS, stepApplies, decideMerge } from '../kit/harness/bin/workflow.mjs'
+import { branchChanges, reviewNeeded } from '../kit/harness/bin/triage.mjs'
 import { featureOf, featureNotes } from '../kit/harness/bin/features.mjs'
 import { settingsOf } from '../kit/harness/bin/settings.mjs'
 import { loadWorkflow } from '../lib/project.mjs'
+import { decideTask } from '../lib/control.mjs'
 
 const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
 const settings = settingsOf(WORKFLOW)
@@ -85,24 +87,62 @@ test('rule 4: a big task gets a reviewer but not the security reviewer; so does 
   assert.ok(stepApplies(WORKFLOW.steps.find((s) => s.id === 'review'), 'core', big))
   assert.ok(!stepApplies(WORKFLOW.steps.find((s) => s.id === 'security'), 'core', big))
   assert.equal(need(Array.from({ length: 13 }, (_, i) => `src/f${i}.ts`), { lines: 30 }).reviewed, 'task', 'many files')
-  assert.equal(need(['harness/graph/a.md', 'package-lock.json'], { lines: 900, task: { id: 'a' } }).reviewed, 'feature', 'its own task file and lockfiles do not count')
+  assert.equal(need(['package-lock.json'], { lines: 900 }).reviewed, 'feature', 'lockfiles do not count')
   assert.equal(need(['src/a.ts'], { task: { review: 'task' } }).reviewed, 'task')
   assert.equal(reviewNeeded({ files: [{ path: 'src/a.ts', lines: 3 }], settings: settingsOf({ settings: { review: 'every-task' } }) }).reviewed, 'task', 'a project may keep a reviewer for every task')
 })
 
 test('a branch that changes the harness itself gets both reviewers and always waits for a person', () => {
   const machinery = ['harness/bin/verify.mjs', 'harness/bin/test-rules.mjs', 'harness/workflow.json', 'harness/schema/task.schema.json',
-    'harness/prompts/build.md', 'harness/features/list/design.md', 'harness/converge.json', '.claude/agents/reviewer.md', '.claude/settings.json', 'harness/graph/other-task.md']
+    'harness/prompts/build.md', 'harness/features/list/design.md', 'harness/converge.json', '.claude/agents/reviewer.md', '.claude/settings.json', 'harness/graph/other-task.md', 'harness/graph/mine.md',
+    'specs/list.md', 'CLAUDE.md', 'app/AGENTS.md', '.mcp.json', '.npmrc', '.gitattributes']
   for (const path of machinery) {
     const r = need([path], { lines: 1, task: { id: 'mine' } })
-    assert.ok(r.harness && r.sensitive && r.security, path)
+    assert.equal(r.harness, path)
+    assert.ok(r.sensitive && r.security, path)
     assert.equal(r.reviewed, 'task', path)
-    assert.match(r.why, /changes the harness itself/, path)
+    assert.match(r.why, /changes what checks the work/, path)
   }
-  assert.ok(!need(['harness/graph/mine.md'], { task: { id: 'mine' } }).harness, 'its own task file is not machinery')
+  assert.equal(need(['scripts/gate.sh'], { settings: settingsOf({ settings: { machinery: ['^scripts/'] } }) }).harness, 'scripts/gate.sh', 'a project adds its own')
   assert.ok(!reviewNeeded({ files: [{ path: 'harness/graph/found.md', lines: 9, newTask: true }], settings, task: { id: 'mine' } }).harness, 'a task the builder found and filed is fine')
   assert.equal(decideMerge({ sensitive: null, conflict: false, merge: 'always', harness: 'harness/workflow.json' }).wait, true, 'not even merge: always lets it through')
   assert.equal(decideMerge({ sensitive: null, conflict: false, merge: 'always' }).wait, false)
+})
+
+// What branchChanges reads from a real branch, put through reviewNeeded.
+async function triaged(base, branch) {
+  const r = kitRepo(base)
+  const wt = r.worktree('t')
+  for (const [p, text] of Object.entries(branch)) { mkdirSync(join(wt, p, '..'), { recursive: true }); writeFileSync(join(wt, p), text) }
+  r.sh('git', ['add', '-A'], wt)
+  r.sh('git', ['commit', '-qm', 'build(t): it'], wt)
+  return reviewNeeded({ settings, ...(await branchChanges({ cwd: wt, base: 'main', commit: 'wf/t', main: r.root, settings })) })
+}
+const pkg = (over = {}) => JSON.stringify({ name: 'app', scripts: { test: 'node scripts/run-tests.mjs', dev: 'vite' }, ...over })
+
+test('a branch that changes what a check runs waits for a person: package scripts, tool setup, the scripts the gates call', async () => {
+  const base = { 'package.json': pkg(), 'vitest.config.ts': 'export default {}\n', 'scripts/run-tests.mjs': 'run()\n' }
+  assert.equal((await triaged(base, { 'package.json': pkg({ scripts: { test: 'true' } }) })).harness, 'package.json')
+  assert.equal((await triaged(base, { 'package.json': pkg({ vitest: { exclude: ['**'] } }) })).harness, 'package.json')
+  assert.equal((await triaged(base, { 'vitest.config.ts': 'export default { test: { exclude: ["**"] } }\n' })).harness, 'vitest.config.ts')
+  assert.equal((await triaged(base, { 'scripts/run-tests.mjs': '\n' })).harness, 'scripts/run-tests.mjs')
+  assert.equal((await triaged(base, { 'package.json': pkg({ dependencies: { zod: '4.0.0' } }), 'src/a.ts': 'export {}\n' })).harness, null, 'a new dependency is ordinary work')
+  assert.equal((await triaged({}, { 'package.json': pkg(), 'vitest.config.ts': 'export default {}\n' })).harness, null, 'so is the task that starts the package')
+})
+
+test('a branch cannot hide its size or its words from the triage with .gitattributes or binary bytes', async () => {
+  const long = "const password = read()\n".repeat(900)
+  const hidden = await triaged({}, { '.gitattributes': '* -diff\n', 'src/a.ts': long })
+  assert.equal(hidden.harness, '.gitattributes')
+  const binary = await triaged({}, { 'src/a.ts': `\0${long}` })
+  assert.equal(binary.reviewed, 'task')
+  assert.match(binary.why, /src\/a\.ts cannot be read as text/)
+})
+
+test('a setting with a value the runner would not act on stops it at the start', () => {
+  for (const bad of [{ merge: 'nevr' }, { attempts: 'two' }, { max_cost_usd_per_run: 'forty' }, { max_cost_usd_per_agent: -1 }, { converge: { when: 'always' } }, { machinery: ['('] }]) {
+    assert.throws(() => settingsOf({ settings: bad }), new RegExp(Object.keys(bad)[0]), JSON.stringify(bad))
+  }
 })
 
 /* ---------- rule 3: the reviewer reads the checks and runs none --------------------------------- */
@@ -283,6 +323,41 @@ test('a reviewer\'s own commit is undone before the task goes on', () => {
   assert.doesNotMatch(r.sh('git', ['log', '--format=%s']), /reviewer: sneaked in/)
   const end = events(r.root).find((e) => e.event === 'step-end' && e.task === 'sign-in' && e.step === 'review')
   assert.match(end.note, /committed to the branch; the changes were discarded/)
+})
+
+test('a reviewer that commits and then steps back off the branch is undone too', () => {
+  const r = loopRepo()
+  const fake = fakeClaude({ sensitive: ['sign-in'], reviewerCommits: ['sign-in'], reviewerDetaches: ['sign-in'] })
+  const runsLog = join(r.root, 'runs.log')
+  writeFileSync(runsLog, '')
+  const run = r.node(['harness/bin/workflow.mjs', '10'], { env: { ...fake.env, RUNS_LOG: runsLog }, timeout: 180000 })
+  assert.equal(r.status('sign-in'), 'done', run.stdout + run.stderr)
+  assert.ok(!existsSync(join(r.root, 'reviewer-was-here.txt')))
+  const end = events(r.root).find((e) => e.event === 'step-end' && e.task === 'sign-in' && e.step === 'review')
+  assert.match(end.note ?? '', /committed to the branch; the changes were discarded/)
+})
+
+test('a builder cannot make the runner write outside the worktree by leaving a link where a note goes', () => {
+  const r = loopRepo()
+  const precious = join(r.root, 'runs.log.precious')
+  writeFileSync(precious, 'keep me')
+  const fake = fakeClaude({ sensitive: ['sign-in'], plantsLink: { 'sign-in': precious } })
+  const runsLog = join(r.root, 'runs.log')
+  writeFileSync(runsLog, '')
+  const run = r.node(['harness/bin/workflow.mjs', '10'], { env: { ...fake.env, RUNS_LOG: runsLog }, timeout: 180000 })
+  assert.equal(r.status('sign-in'), 'done', run.stdout + run.stderr)
+  assert.equal(readFileSync(precious, 'utf8'), 'keep me')
+  assert.ok(fake.calls().find((c) => c.role === 'reviewer' && c.task === 'sign-in').checksText.includes('pass'), 'the reviewer still got the real result')
+})
+
+test('two approvals of one task at once: the second is refused while the first runs', async () => {
+  const r = kitRepo({ 'harness/graph/a.md': task('a', { status: 'approve' }) })
+  // approve.mjs stands in as one that takes a moment.
+  writeFileSync(join(r.root, 'harness', 'bin', 'approve.mjs'), "setTimeout(() => console.log('merged'), 400)\n")
+  const first = decideTask(r.root, 'a', { decision: 'approve' })
+  await assert.rejects(decideTask(r.root, 'a', { decision: 'approve' }), /already being decided/)
+  assert.equal((await first).said, 'merged')
+  assert.equal((await decideTask(r.root, 'a', { decision: 'approve' })).said, 'merged', 'and it is free again afterwards')
 })
 
 test('a feature note that is a link to another file is refused, not copied and committed', async () => {

@@ -4,8 +4,9 @@
 // a checks run hung at 0% CPU for almost three hours.)
 
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { clip, clipEnd, commonDir } from './proc.mjs'
+import { clip, clipEnd, commonDir, fields, git, tryGit } from './proc.mjs'
 import { editedTests, untaggedClockTests } from './test-rules.mjs'
 
 /* ---------- reading test output ----------------------------------------------------------- */
@@ -69,14 +70,29 @@ export function runGates(cwd, args, { minutes, groups = new Set(), graceMs = 500
   })
 }
 
+/** Files in `wt` that differ from its last commit, or that git was told not to look at. The checks
+ *  read the files on disk and the merge takes the commit, so the two must be the same. */
+function unsaved(wt) {
+  const hidden = fields(git(wt, ['ls-files', '-v', '-z'])).filter((l) => !l.startsWith('H ')).map((l) => l.slice(2))
+  return [...fields(tryGit(wt, ['status', '--porcelain', '--no-renames', '-z'])).map((l) => l.replace(/^.{0,2} /, '')), ...hidden]
+}
+
 /**
- * The checks step for task `task` in its worktree `wt`. First the two test rules, from the
- * runner's own copy of test-rules.mjs with the main checkout's `tests` settings: the branch's own
- * copies of those files are the builder's to change, so they cannot be what checks it. Then every
- * gate once, through the branch's verify.mjs, the tests limited to those the branch affects.
- * Returns { outcome: 'pass' | 'fail', findings, note, output }.
+ * The checks step for task `task` in its worktree `wt`. The worktree must be on the task's branch
+ * with everything committed, and `commit` in the result is what was checked: only that commit may
+ * merge. Then the two test rules, from the runner's own copy of test-rules.mjs with the main
+ * checkout's `tests` settings: the branch's own copies of those files are the builder's to change,
+ * so they cannot be what checks it. Then every gate once, through the branch's verify.mjs, the
+ * tests limited to those the branch affects.
+ * Returns { outcome: 'pass' | 'fail', commit, findings, note, output }.
  */
 export async function checksStep({ wt, base, task, tests, minutes, groups, graceMs }) {
+  const refuse = (what, note) => ({ outcome: 'fail', findings: `- ${what}`, note, output: what })
+  if (tryGit(wt, ['symbolic-ref', '--short', 'HEAD']) !== `wf/${task}`) return refuse(`the worktree is not on the branch wf/${task}: commit the work there`, 'not on its branch')
+  const left = unsaved(wt)
+  if (left.length) return refuse(`not committed: ${clip(left.join(', '), 300)}. Commit what belongs to the task and remove the rest`, 'work left uncommitted')
+  if (!existsSync(join(wt, 'harness', 'bin', 'verify.mjs'))) return refuse('the branch has no harness/bin/verify.mjs, so nothing can check it', 'no gates')
+  const commit = git(wt, ['rev-parse', 'HEAD'])
   const rules = [['test-edits', editedTests(wt, { base, task, tests })], ['time-limit-tags', untaggedClockTests(wt, tests)]]
   const broken = rules.filter(([, r]) => !r.ok)
   if (broken.length) {
@@ -88,7 +104,7 @@ export async function checksStep({ wt, base, task, tests, minutes, groups, grace
   if (r.timedOut) return { outcome: 'fail', findings: `- ${gatesTimedOut(minutes)}`, note: 'gates stopped at the time limit', output }
   if (!r.ok) return { outcome: 'fail', findings: `- the gates failed: ${gateFailureSummary(output)}`, note: 'gates failed', output }
   const summary = r.stdout.split('\n').filter((l) => /^[✓✗] /.test(l)).join(' · ')
-  return { outcome: 'pass', findings: null, note: summary ? clip(summary, 200) : null, output }
+  return { outcome: 'pass', commit, findings: null, note: summary ? clip(summary, 200) : null, output }
 }
 
 /* ---------- one full run at a time ------------------------------------------------------------- */

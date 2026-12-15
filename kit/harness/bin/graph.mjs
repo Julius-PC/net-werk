@@ -10,6 +10,7 @@
 //   node harness/bin/graph.mjs status        where the build is
 //   node harness/bin/graph.mjs set <id> <status> [--notes "..."] [--claim <slot>] [--branch <b>]
 //                                          [--attempts <n>] [--sensitive "why"] [--reviewed task|feature]
+//                                          [--checked <commit>]
 //                                          status 'dropped' = superseded, not done; needs --notes
 //   node harness/bin/graph.mjs mermaid       graph as a mermaid diagram
 
@@ -65,7 +66,7 @@ export function parseFrontmatter(raw, file) {
 const unquote = (s) => s.replace(/^["'](.*)["']$/, '$1')
 
 export function serialize(task, body) {
-  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'decision', 'depends_on', 'spec', 'review', 'may_edit_tests', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'reviewed', 'notes']
+  const order = ['id', 'title', 'phase', 'status', 'owner', 'priority', 'decision', 'depends_on', 'spec', 'review', 'may_edit_tests', 'verify', 'artifacts', 'acceptance', 'claimed_by', 'branch', 'attempts', 'sensitive', 'reviewed', 'checked', 'notes']
   const lines = ['---']
   for (const key of order) {
     const value = task[key]
@@ -306,7 +307,7 @@ function cmdStatus({ tasks, byId, problems }) {
 }
 
 function cmdSet({ tasks, byId }, id, status, flags) {
-  const { notes, claim, branch, attempts, sensitive, reviewed } = flags
+  const { notes, claim, branch, attempts, sensitive, reviewed, checked } = flags
   const task = byId.get(id)
   if (!task) throw new Error(`no such task: ${id}`)
   if (!SCHEMA.properties.status.enum.includes(status)) {
@@ -331,6 +332,9 @@ function cmdSet({ tasks, byId }, id, status, flags) {
   if (attempts !== null && attempts !== undefined) rest.attempts = Number(attempts)
   if (sensitive) rest.sensitive = sensitive
   if (reviewed) rest.reviewed = reviewed
+  // The commit that passed its checks; work that starts again has none.
+  if (checked) rest.checked = checked
+  if (status === 'todo' || status === 'doing') delete rest.checked
   if (status === 'todo') delete rest.sensitive
   writeFileSync(_file, serialize(rest, _body))
   console.log(`${id}: ${status}${notes ? ` (${notes})` : ''}`)
@@ -338,7 +342,7 @@ function cmdSet({ tasks, byId }, id, status, flags) {
 
 // `--notes` takes every word up to the next flag, so notes need no quoting from a shell script.
 function parseFlags(args) {
-  const names = ['notes', 'claim', 'branch', 'attempts', 'sensitive', 'reviewed']
+  const names = ['notes', 'claim', 'branch', 'attempts', 'sensitive', 'reviewed', 'checked']
   const flags = {}
   let key = null
   for (const a of args) {

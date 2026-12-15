@@ -22,9 +22,23 @@ export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lo
 // The harness's own machinery: its gates and scripts, settings, schema, prompts and agents, the
 // feature notes every builder reads, and the converge record. A builder that changes any of these
 // could loosen the checks for itself and every later task, so a branch that does always gets a
-// reviewer, the security reviewer, and a person's approval (as does one that changes another
-// task's file; its own is ignored).
-export const MACHINERY = /^harness\/(bin|schema|prompts|features)\/|^harness\/(workflow|converge)\.json$|^\.claude\//
+// reviewer, the security reviewer, and a person's approval (as does one that changes any existing
+// or its own task file). settings.machinery adds a project's own paths; triage.mjs adds the
+// files its checks name, TOOL_SETUP, and the parts of package.json that decide what a check runs.
+export const MACHINERY = new RegExp([
+  String.raw`^harness\/(bin|schema|prompts|features)\/`, String.raw`^harness\/(workflow|converge)\.json$`, String.raw`^\.claude\/`,
+  // What agents are told, and what a feature is checked against.
+  String.raw`^specs\/`, String.raw`(^|\/)(CLAUDE|AGENTS)(\.local)?\.md$`, String.raw`(^|\/)\.mcp\.json$`,
+  // What npm and git themselves do.
+  String.raw`(^|\/)\.(npmrc|gitattributes|gitmodules)$`,
+].join('|'))
+
+// The setup of the test, type and lint tools. Machinery too, except in the branch that starts the
+// package (its package.json is new there): that one has to write them.
+export const TOOL_SETUP = new RegExp([
+  String.raw`(^|\/)(vitest|jest|playwright|vite|babel|eslint)[\w.-]*\.config\.`, String.raw`(^|\/)\.(eslintrc|mocharc|babelrc|swcrc)`,
+  String.raw`(^|\/)[tj]sconfig[\w.-]*\.json$`, String.raw`(^|\/)(pytest|tox)\.ini$`,
+].join('|'))
 
 // How packages are installed when settings.packages does not say.
 export const PACKAGES_INSTALL = 'npm ci --prefer-offline --no-audit --no-fund --loglevel=error'
@@ -47,6 +61,7 @@ const DEFAULTS = {
   max_cost_usd_per_run: null,
   max_cost_usd_per_agent: null,
   sensitive: { paths: SENSITIVE_PATHS, words: SENSITIVE_WORDS },
+  machinery: [],
   check_commands: [],
   allowed_tools: [],
   claude_args: [],
@@ -64,7 +79,9 @@ export function settingsOf(workflow) {
   for (const k of NESTED) if (given[k] != null && !isObject(given[k])) bad(`${k} must be an object like ${JSON.stringify(DEFAULTS[k])}`)
   const s = { ...DEFAULTS, ...given }
   for (const k of NESTED) s[k] = { ...DEFAULTS[k], ...(given[k] ?? {}) }
-  for (const k of ['check_commands', 'allowed_tools', 'claude_args']) if (!Array.isArray(s[k])) bad(`${k} must be a list`)
+  for (const k of ['machinery', 'check_commands', 'allowed_tools', 'claude_args']) if (!Array.isArray(s[k])) bad(`${k} must be a list`)
+  const isRegExp = (r) => { try { return !!new RegExp(r) } catch { return false } }
+  for (const [k, r] of [['sensitive.paths', s.sensitive.paths], ['sensitive.words', s.sensitive.words], ...s.machinery.map((m) => ['machinery', m])]) if (!isRegExp(r)) bad(`${k} has a pattern that is not a regular expression: ${r}`)
   if (s.parallel !== 'auto' && !(Number(s.parallel) > 0)) bad('parallel must be "auto" or a number')
   if (!(Number.isInteger(s.max_parallel) && s.max_parallel > 0)) bad('max_parallel must be a whole number above 0')
   if (!positive(s.max_tasks_per_run)) bad('max_tasks_per_run must be a positive number')
@@ -72,6 +89,11 @@ export function settingsOf(workflow) {
   if (!positive(s.checks_timeout_minutes)) bad('checks_timeout_minutes must be a positive number')
   if (!(Number.isInteger(s.batch.size) && s.batch.size > 0 && positive(s.batch.every_minutes))) bad('batch must be like {"size": 4, "every_minutes": 60}')
   if (!positive(s.big_task.lines) || !positive(s.big_task.files)) bad('big_task must be like {"lines": 400, "files": 12}')
+  if (!(Number.isInteger(s.attempts) && s.attempts > 0)) bad('attempts must be a whole number above 0')
+  for (const k of ['max_cost_usd_per_run', 'max_cost_usd_per_agent']) if (s[k] != null && !positive(s[k])) bad(`${k} must be a positive number`)
+  if (!['auto-unless-sensitive', 'always', 'never'].includes(s.merge)) bad('merge must be "auto-unless-sensitive", "always" or "never"')
+  if (!['off', 'on-feature-done'].includes(s.converge.when)) bad('converge.when must be "off" or "on-feature-done"')
+  if (!(Number.isInteger(s.converge.max_rounds) && s.converge.max_rounds > 0)) bad('converge.max_rounds must be a whole number above 0')
   if (!['sensitive-or-big', 'every-task'].includes(s.review)) bad('review must be "sensitive-or-big" or "every-task"')
   if (!['sensitive', 'every-task', 'off'].includes(s.security)) bad('security must be "sensitive", "every-task" or "off"')
   if (s.tests != null && typeof s.tests?.run !== 'string') bad('tests must be like {"run": "node --test", "full": "npm test"}')

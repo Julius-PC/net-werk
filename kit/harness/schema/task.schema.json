@@ -131,6 +131,10 @@
       "type": "string",
       "description": "Set by the workflow runner from the security review: why a person should approve this task before it is merged."
     },
+    "checked": {
+      "type": "string",
+      "description": "Set by the workflow runner: the commit of the task's branch that passed its checks. The batch merge merges exactly that commit."
+    },
     "reviewed": {
       "type": "string",
       "enum": [

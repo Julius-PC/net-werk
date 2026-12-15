@@ -27,7 +27,7 @@ import { spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { projectSettings, testsOf } from './settings.mjs'
-import { editedTests, untaggedClockTests, taskOfCheckout, baseOf } from './test-rules.mjs'
+import { editedTests, untaggedClockTests, taskOfCheckout, taskOnBase, baseOf } from './test-rules.mjs'
 import { affectedTests } from './affected-tests.mjs'
 import { failingTests } from './checks.mjs'
 
@@ -86,7 +86,7 @@ const kitGates = {
   },
   'task-verify': () => {
     if (!task) return record('task-verify', true, 'skipped — not a task worktree')
-    const cmd = sh(`node harness/bin/graph.mjs brief ${task}`).out.match(/^verify:\s+(.*)$/m)?.[1]
+    const cmd = taskOnBase(ROOT, base, task).verify // as planned, not as the branch has it
     if (!cmd) return record('task-verify', true, `skipped — ${task} has no verify: command`)
     command('task-verify', cmd)
   },

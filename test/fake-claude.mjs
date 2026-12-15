@@ -52,6 +52,9 @@ if (role === 'builder') {
   // FAKE_FILES: this builder files work it found as a new task; FAKE_GRANTS: one that may edit a test.
   const filed = ['FAKE_FILES', 'FAKE_GRANTS'].find((k) => (process.env[k] ?? '').split(',').includes(task))
   if (filed) writeFileSync('harness/graph/found-by-' + task + '.md', '---\\nid: found-by-' + task + '\\ntitle: Work the builder found\\nphase: core\\nstatus: todo\\nowner: human\\ndepends_on: []\\n' + (filed === 'FAKE_GRANTS' ? 'may_edit_tests:\\n  - test/old.test.mjs\\n' : '') + 'acceptance:\\n  - it works as described\\n---\\n\\nFound.\\n')
+  // FAKE_PLANTS_LINK: this builder leaves a link to a file elsewhere where the checks note goes.
+  const link = JSON.parse(process.env.FAKE_PLANTS_LINK ?? '{}')[task]
+  if (link) { mkdirSync('harness/.notes', { recursive: true }); require('node:fs').symlinkSync(link, 'harness/.notes/' + task + '-checks.md') }
   execFileSync('git', ['add', '-A', 'src', 'test', 'harness'])
   execFileSync('git', ['commit', '-qm', 'build(' + task + '): fake'])
 }
@@ -65,6 +68,8 @@ if (role === 'reviewer' && (process.env.FAKE_REVIEWER_COMMITS ?? '').split(',').
   writeFileSync('reviewer-was-here.txt', 'x')
   execFileSync('git', ['add', 'reviewer-was-here.txt'])
   execFileSync('git', ['commit', '-qm', 'reviewer: sneaked in'])
+  // FAKE_REVIEWER_DETACHES: and steps back, so HEAD looks untouched while the branch has moved.
+  if ((process.env.FAKE_REVIEWER_DETACHES ?? '').split(',').includes(task)) execFileSync('git', ['checkout', '-q', '--detach', 'HEAD~1'])
 }
 if (role === 'reviewer' || role === 'security-reviewer') text = '\\x60\\x60\\x60json\\n{"verdict": "pass", "sensitive": false, "findings": []}\\n\\x60\\x60\\x60'
 if (role === 'spec-reviewer') text = '\\x60\\x60\\x60json\\n{"converged": true, "checked": 1, "gaps": []}\\n\\x60\\x60\\x60'
@@ -76,7 +81,7 @@ const dirs = []
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
 
 /** Install the fake: `env` puts it first on PATH; `calls()` reads what it was asked to do. */
-export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [], reviewerEdits = [], files = [], grants = [] } = {}) {
+export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [], reviewerEdits = [], reviewerDetaches = [], plantsLink = {}, files = [], grants = [] } = {}) {
   const bin = mkdtempSync(join(tmpdir(), 'net-werk-fake-claude-'))
   dirs.push(bin)
   writeFileSync(join(bin, 'claude'), FAKE)
@@ -84,7 +89,7 @@ export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [],
   const log = join(bin, 'calls.jsonl')
   writeFileSync(log, '')
   return {
-    env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: log, FAKE_SENSITIVE: sensitive.join(','), FAKE_HARNESS: harness.join(','), FAKE_REVIEWER_COMMITS: reviewerCommits.join(','), FAKE_REVIEWER_EDITS: reviewerEdits.join(','), FAKE_FILES: files.join(','), FAKE_GRANTS: grants.join(',') },
+    env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: log, FAKE_SENSITIVE: sensitive.join(','), FAKE_HARNESS: harness.join(','), FAKE_REVIEWER_COMMITS: reviewerCommits.join(','), FAKE_REVIEWER_EDITS: reviewerEdits.join(','), FAKE_REVIEWER_DETACHES: reviewerDetaches.join(','), FAKE_PLANTS_LINK: JSON.stringify(plantsLink), FAKE_FILES: files.join(','), FAKE_GRANTS: grants.join(',') },
     calls: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)),
   }
 }

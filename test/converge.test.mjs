@@ -8,7 +8,8 @@ import { writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { kitRepo, task } from './kit-repo.mjs'
-import { specOf, featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS, featureText, markBuilt, slugOf } from '../kit/harness/bin/converge.mjs'
+import { featureKey, featuresToCheck, parseConvergence, gapTasks, MAX_GAPS, featureText, markBuilt, slugOf } from '../kit/harness/bin/converge.mjs'
+import { specOf } from '../kit/harness/bin/features.mjs'
 
 const t = (id, status, spec = 'specs/a.md', phase = 'core') => ({ id, status, spec, phase, title: `Do ${id}`, acceptance: ['it works as described'] })
 

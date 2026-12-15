@@ -74,7 +74,7 @@ test('fault 1 is gone: every kit module imports from a plain copy of harness/bin
       await assert.doesNotReject(import(pathToFileURL(join(dir, 'harness', 'bin', f)).href), f)
     }
     const wf = await import(pathToFileURL(join(dir, 'harness', 'bin', 'workflow.mjs')).href)
-    assert.equal(typeof wf.reviewNeeded, 'function')
+    assert.equal(typeof wf.decideMerge, 'function')
     assert.ok(!FILES['harness/bin/graph.mjs'], 'the fixture puts no stand-in over a kit file')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

@@ -15,19 +15,11 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
+import { featureOf, notesOf, specOf, splitSpec } from './features.mjs'
 import { parseFrontmatter, serialize } from './graph.mjs'
 import { clip, run as runIn } from './proc.mjs'
 
 /* ---------- pure parts (tested in net-werk's test/converge.test.mjs) ---------- */
-
-// The feature a task belongs to: its `spec:` as written (a file, or file#section); null when none.
-export const specOf = (task) => (task.spec ? String(task.spec).trim() || null : null)
-
-// A task's spec: as { file, anchor }: anchor is null when the feature is the whole file.
-export const splitSpec = (spec) => {
-  const [file, anchor] = String(spec).split('#')
-  return { file, anchor: anchor || null }
-}
 
 // A heading's anchor, as GitHub makes it: lower case, punctuation dropped, spaces to dashes.
 export const slugOf = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-')
@@ -140,14 +132,6 @@ export function gapTasks(verdict, spec, taken, phase) {
 
 /* ---------- one converge round, run by the workflow runner -------------------------------- */
 
-/**
- * Check each finished feature against its whole spec, and turn the gaps into tasks. Returns how
- * many gap tasks it made. The spec reviewer runs through `runAgent`, so its cost counts toward the
- * run and a usage limit stops it like any other agent. It is also the one review of the tasks that
- * had no reviewer of their own. `only` checks one spec now; `serial` queues git work in the main
- * checkout `root`; `halted()` says the run takes no new agent work; `notesIn(task, wt)` gives the
- * feature notes in the checkout `wt`.
- */
 // A task's spec: comes from a task file, which converge itself writes from model output: only
 // a markdown file inside the project is read, or later marked built.
 const specPath = (root, file) => {
@@ -155,7 +139,15 @@ const specPath = (root, file) => {
   return p.startsWith(root + sep) && p.endsWith('.md') ? p : null
 }
 
-export async function convergeRound(only, { root: ROOT, base, conv, runAgent, serial, emit, say, halted, notesIn }) {
+/**
+ * Check each finished feature against its whole spec, and turn the gaps into tasks. Returns how
+ * many gap tasks it made. The spec reviewer runs through `runAgent`, so its cost counts toward the
+ * run and a usage limit stops it like any other agent. It is also the one review of the tasks that
+ * had no reviewer of their own. `only` checks one spec now; `serial` queues git work in the main
+ * checkout `root`; `halted()` says the run takes no new agent work; `steps` are the
+ * workflow's feature_steps, whose notes the reviewer reads in its own checkout.
+ */
+export async function convergeRound(only, { root: ROOT, base, conv, runAgent, serial, emit, say, halted, steps }) {
   const run = (cmd, args) => runIn(cmd, args, { cwd: ROOT })
   const graph = (...args) => run('node', ['harness/bin/graph.mjs', ...args])
   const dir = join(ROOT, 'harness', 'graph')
@@ -190,7 +182,7 @@ export async function convergeRound(only, { root: ROOT, base, conv, runAgent, se
       `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
       ...f.tasks.map((t) => `- \`${t.id}\`${t.reviewed === 'task' ? '' : ' (no reviewer of its own)'}: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`),
       ...(unreviewed.length ? ['', `This is also the one code review of the ${unreviewed.length} task(s) marked "no reviewer of its own": for each, check its acceptance lines are met, its tests really test them and were not weakened, and its structure is sound (see your Feature review section). A problem there is a gap like any other.`] : [])].join('\n')
-    const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, featureNotes: notesIn(f.tasks[0] ?? {}, wt) }
+    const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, featureNotes: notesOf(wt, featureOf({ spec: f.spec }).slug, steps).filter((n) => existsSync(n.path)) }
     say(`» converge: ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec${unreviewed.length ? ` and reviewing ${unreviewed.length} task(s) with no reviewer of their own` : ''}`)
     let res
     try {

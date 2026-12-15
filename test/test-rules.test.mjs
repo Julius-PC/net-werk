@@ -89,6 +89,56 @@ test('the checks step runs the test rules from the runner, so a branch that loos
   assert.match(c.findings, /test-edits: .*test\/old\.test\.mjs/)
 })
 
+/** Commit everything in the task's worktree, then the checks step as the runner calls it. */
+const commitAll = (r, wt, msg = 'build: work') => { r.sh('git', ['add', '-A'], wt); r.sh('git', ['commit', '-qm', msg], wt) }
+const check = (r, wt, id) => checksStep({ wt, base: 'main', task: id, tests: testsOf(projectSettings(r.root)), minutes: 1 })
+
+test('the checks refuse a branch whose files on disk are not what it committed, since the commit is what merges', async () => {
+  const r = repo()
+  const wt = r.worktree('alpha')
+  // A weakened test is committed, then the original is put back on disk only.
+  const old = join(wt, 'test', 'old.test.mjs')
+  const original = readFileSync(old, 'utf8')
+  writeFileSync(old, "import { test } from 'node:test'\ntest.skip('a is 1', () => {})\n")
+  commitAll(r, wt)
+  writeFileSync(old, original)
+  let c = await check(r, wt, 'alpha')
+  assert.equal(c.outcome, 'fail')
+  assert.match(c.findings, /not committed: test\/old\.test\.mjs/)
+  assert.equal(gate(r, wt).status, 1, 'and the test-edits gate reads the commit too')
+  // The same with git told not to look at the file.
+  r.sh('git', ['update-index', '--assume-unchanged', 'test/old.test.mjs'], wt)
+  assert.equal(r.sh('git', ['status', '--porcelain'], wt), '')
+  c = await check(r, wt, 'alpha')
+  assert.match(c.findings, /not committed: test\/old\.test\.mjs/)
+})
+
+test('the checks fail, not pass, without verify.mjs or off the task\'s branch; a pass names the commit it checked', async () => {
+  const r = repo()
+  const wt = r.worktree('alpha')
+  write(join(wt, 'src', 'b.mjs'), 'export const b = 2\n')
+  commitAll(r, wt)
+  const good = await check(r, wt, 'alpha')
+  assert.equal(good.outcome, 'pass', good.output)
+  assert.equal(good.commit, r.sh('git', ['rev-parse', 'wf/alpha']).trim())
+  r.sh('git', ['checkout', '-q', '--detach'], wt)
+  assert.match((await check(r, wt, 'alpha')).findings, /not on the branch wf\/alpha/)
+  r.sh('git', ['checkout', '-q', 'wf/alpha'], wt)
+  rmSync(join(wt, 'harness', 'bin', 'verify.mjs'))
+  commitAll(r, wt)
+  assert.match((await check(r, wt, 'alpha')).findings, /no harness\/bin\/verify\.mjs/)
+})
+
+test('a task\'s verify: command is the planned one, whatever its branch says', () => {
+  const r = kitRepo({ 'harness/graph/alpha.md': task('alpha', { extra: 'verify: exit 1\n' }) })
+  const wt = r.worktree('alpha')
+  const file = join(wt, 'harness', 'graph', 'alpha.md')
+  writeFileSync(file, readFileSync(file, 'utf8').replace('verify: exit 1', 'verify: "true"'))
+  commitAll(r, wt)
+  const g = r.node(['harness/bin/verify.mjs'], { cwd: wt })
+  assert.equal(g.status, 1, g.stdout)
+})
+
 test('an existing test whose name git would quote is guarded like any other', () => {
   const r = repo()
   write(join(r.root, 'test', 'café "menu".test.mjs'), "import { test } from 'node:test'\ntest('menu', () => {})\n")

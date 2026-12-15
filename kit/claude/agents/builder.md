@@ -24,8 +24,9 @@ builders working on other tasks at the same time cannot get in your way. (From t
 - Implement exactly this task. If you find work that belongs to another task, add a new task
   file in `harness/graph/` instead of doing it (without `may_edit_tests`: only the planner grants that).
 - Do not edit existing task files: the runner owns their status. Do not change the harness itself
-  (`harness/bin`, `harness/workflow.json`, its prompts, schema and notes, or `.claude/`) unless the
-  task says to: such a branch always waits for a person to approve it.
+  (`harness/bin`, `harness/workflow.json`, its prompts, schema and notes, or `.claude/`), `specs/`, the
+  test, type or lint setup, or `package.json` scripts unless the task needs it: such a branch always
+  waits for a person to approve it.
 - **Write the tests yourself**, before or with the code: at least one per acceptance line a test
   can check, named after the line, in the project's framework and folders. Anything the project
   rules call critical (privacy, money, secrets, auth) gets a test that fails if the rule breaks.
@@ -44,6 +45,7 @@ builders working on other tasks at the same time cannot get in your way. (From t
 
 ## Finish
 
-Commit on your branch as `build(<task-id>): <title>`. If you are genuinely blocked (you need a
+Commit on your branch as `build(<task-id>): <title>`, with nothing left uncommitted (`git status` is
+empty): the checks refuse a branch with loose files. If you are genuinely blocked (you need a
 credential, a decision or an asset from a person), say so in one line starting `BLOCKED:` and
 stop. Never invent a placeholder to get past a gate.
