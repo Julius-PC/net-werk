@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseFrontmatter } from './graph.mjs'
 import { walkCode } from './affected-tests.mjs'
-import { git, tryGit } from './proc.mjs'
+import { fields, git, tryGit } from './proc.mjs'
 
 /** The task whose worktree `root` is (its branch is wf/<id>), or null in any other checkout. */
 export const taskOfCheckout = (root) => tryGit(root, ['rev-parse', '--abbrev-ref', 'HEAD'])?.match(/^wf\/([a-z0-9-]+)$/)?.[1] ?? null
@@ -40,10 +40,9 @@ export function editedTests(root, { base, task, tests }) {
   if (!from) return { ok: false, detail: `cannot find where this branch left ${base}`, edited: [] }
   const guarded = (p) => tests.pattern.test(p) || tests.protect.test(p)
   const touched = new Set()
-  for (const line of git(root, ['diff', '--name-status', '-M', from]).split('\n').filter(Boolean)) {
-    const [status, path] = line.split('\t')
-    if (!status.startsWith('A')) touched.add(path) // M, D, T, and R's old path
-  }
+  // Without rename detection a moved test is a deleted one, which is what matters here.
+  const changes = fields(git(root, ['diff', '--name-status', '--no-renames', '-z', from]))
+  for (let i = 0; i + 1 < changes.length; i += 2) if (changes[i] !== 'A') touched.add(changes[i + 1])
   const allowed = new Set(mayEditTests(root, base, task))
   const edited = [...touched].filter((p) => guarded(p) && !allowed.has(p)).sort()
   if (!edited.length) return { ok: true, detail: `no existing test changed${allowed.size ? ` beyond may_edit_tests (${allowed.size})` : ''}`, edited }

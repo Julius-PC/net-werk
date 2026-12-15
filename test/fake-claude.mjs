@@ -49,6 +49,9 @@ if (role === 'builder') {
     w.settings.tests = { ...w.settings.tests, protect: '^nothing$' }
     writeFileSync('harness/workflow.json', JSON.stringify(w, null, 2))
   }
+  // FAKE_FILES: this builder files work it found as a new task; FAKE_GRANTS: one that may edit a test.
+  const filed = ['FAKE_FILES', 'FAKE_GRANTS'].find((k) => (process.env[k] ?? '').split(',').includes(task))
+  if (filed) writeFileSync('harness/graph/found-by-' + task + '.md', '---\\nid: found-by-' + task + '\\ntitle: Work the builder found\\nphase: core\\nstatus: todo\\nowner: human\\ndepends_on: []\\n' + (filed === 'FAKE_GRANTS' ? 'may_edit_tests:\\n  - test/old.test.mjs\\n' : '') + 'acceptance:\\n  - it works as described\\n---\\n\\nFound.\\n')
   execFileSync('git', ['add', '-A', 'src', 'test', 'harness'])
   execFileSync('git', ['commit', '-qm', 'build(' + task + '): fake'])
 }
@@ -68,7 +71,7 @@ const dirs = []
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
 
 /** Install the fake: `env` puts it first on PATH; `calls()` reads what it was asked to do. */
-export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [] } = {}) {
+export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [], files = [], grants = [] } = {}) {
   const bin = mkdtempSync(join(tmpdir(), 'net-werk-fake-claude-'))
   dirs.push(bin)
   writeFileSync(join(bin, 'claude'), FAKE)
@@ -76,7 +79,7 @@ export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [] 
   const log = join(bin, 'calls.jsonl')
   writeFileSync(log, '')
   return {
-    env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: log, FAKE_SENSITIVE: sensitive.join(','), FAKE_HARNESS: harness.join(','), FAKE_REVIEWER_COMMITS: reviewerCommits.join(',') },
+    env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: log, FAKE_SENSITIVE: sensitive.join(','), FAKE_HARNESS: harness.join(','), FAKE_REVIEWER_COMMITS: reviewerCommits.join(','), FAKE_FILES: files.join(','), FAKE_GRANTS: grants.join(',') },
     calls: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)),
   }
 }

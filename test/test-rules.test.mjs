@@ -89,6 +89,18 @@ test('the checks step runs the test rules from the runner, so a branch that loos
   assert.match(c.findings, /test-edits: .*test\/old\.test\.mjs/)
 })
 
+test('an existing test whose name git would quote is guarded like any other', () => {
+  const r = repo()
+  write(join(r.root, 'test', 'café "menu".test.mjs'), "import { test } from 'node:test'\ntest('menu', () => {})\n")
+  r.sh('git', ['add', '-A'])
+  r.sh('git', ['commit', '-qm', 'accented test'])
+  const wt = r.worktree('alpha')
+  writeFileSync(join(wt, 'test', 'café "menu".test.mjs'), 'weakened\n')
+  const g = gate(r, wt)
+  assert.equal(g.status, 1)
+  assert.match(g.stderr, /café "menu"\.test\.mjs/)
+})
+
 test('outside a task worktree the test-edits gate skips and says so', () => {
   const r = repo()
   const g = gate(r, r.root)

@@ -99,6 +99,7 @@ test('a branch that changes the harness itself gets both reviewers and always wa
     assert.match(r.why, /changes the harness itself/, path)
   }
   assert.ok(!need(['harness/graph/mine.md'], { task: { id: 'mine' } }).harness, 'its own task file is not machinery')
+  assert.ok(!reviewNeeded({ files: [{ path: 'harness/graph/found.md', lines: 9, newTask: true }], settings, task: { id: 'mine' } }).harness, 'a task the builder found and filed is fine')
   assert.equal(decideMerge({ sensitive: null, conflict: false, merge: 'always', harness: 'harness/workflow.json' }).wait, true, 'not even merge: always lets it through')
   assert.equal(decideMerge({ sensitive: null, conflict: false, merge: 'always' }).wait, false)
 })
@@ -227,6 +228,18 @@ test('a builder that loosens the gates on its branch is caught: both reviewers, 
   const by = (role) => fake.calls().filter((c) => c.role === role).map((c) => c.task)
   assert.ok(by('reviewer').includes('list-data') && by('security-reviewer').includes('list-data'))
   assert.equal(JSON.parse(readFileSync(join(r.root, 'harness', 'workflow.json'), 'utf8')).settings.tests.protect, undefined, 'main keeps its settings')
+})
+
+test('a builder may file a new task, but not one that may edit existing tests', () => {
+  const r = loopRepo()
+  const fake = fakeClaude({ files: ['list-data'], grants: ['list-screen'] })
+  const runsLog = join(r.root, 'runs.log')
+  writeFileSync(runsLog, '')
+  const run = r.node(['harness/bin/workflow.mjs', '10'], { env: { ...fake.env, RUNS_LOG: runsLog }, timeout: 180000 })
+  assert.equal(run.status, 0, run.stdout + run.stderr)
+  assert.equal(r.status('list-data'), 'done', run.stdout)
+  assert.equal(r.status('found-by-list-data'), 'todo', 'the task it found is on main')
+  assert.equal(r.status('list-screen'), 'approve', 'a file that grants itself may_edit_tests waits for a person')
 })
 
 test('a reviewer\'s own commit is undone before the task goes on', () => {

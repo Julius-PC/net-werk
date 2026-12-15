@@ -51,7 +51,7 @@ import { batchDue, runBatch } from './batch-merge.mjs'
 import { prepareWorktree, prunePackages } from './packages.mjs'
 import { featureNotes, featureOf, notesOf } from './features.mjs'
 import { simulateAgent } from './simulate.mjs'
-import { clip, clock, excludeEverywhere, run as runIn, sleep } from './proc.mjs'
+import { clip, clock, excludeEverywhere, fields, run as runIn, sleep } from './proc.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -121,7 +121,8 @@ export function loadGate({ max, load = () => loadavg()[0], cores = () => availab
  * changed files against the base, each with its changed line count, and `added` its added lines.
  * `settings` are filled in (settingsOf).
  *   - It changes the harness itself (MACHINERY, or another task's file): both reviewers, and a
- *     person approves it, because it could loosen the checks for every later task.
+ *     person approves it, because it could loosen the checks for every later task. A task file the
+ *     branch adds (`newTask`: work the builder found) is allowed, unless it lists may_edit_tests.
  *   - Sensitive (sign-in, personal data, money, keys: by path or by an added line): both.
  *   - Big (more than big_task.lines changed lines or big_task.files files): the reviewer.
  *   - Marked `review: task` by the planner: the reviewer.
@@ -133,7 +134,7 @@ export function reviewNeeded({ task = {}, files = [], added = '', settings }) {
   const paths = new RegExp(settings.sensitive.paths, 'i')
   const words = new RegExp(settings.sensitive.words, 'i')
   const theirs = files.filter((f) => f.path !== `harness/graph/${task.id}.md`)
-  const machinery = theirs.find((f) => MACHINERY.test(f.path) || f.path.startsWith('harness/graph/'))?.path
+  const machinery = theirs.find((f) => MACHINERY.test(f.path) || (f.path.startsWith('harness/graph/') && !f.newTask))?.path
   const counted = theirs.filter((f) => !HARNESS_OWN.test(f.path) && !LOCKFILES.test(f.path))
   const lines = counted.reduce((n, f) => n + f.lines, 0)
   const path = counted.find((f) => paths.test(f.path))?.path
@@ -564,8 +565,14 @@ async function main() {
 
     // The branch's diff against the base, read for reviewNeeded. (A binary file counts no lines.)
     async function triage(t) {
-      const files = (await run('git', ['diff', '--numstat', '--no-renames', `${base}...HEAD`], { cwd: wt })).stdout.split('\n').filter(Boolean)
-        .map((l) => l.split('\t')).map(([a, d, path]) => ({ path, lines: (Number(a) || 0) + (Number(d) || 0) }))
+      const diff = async (...args) => fields((await run('git', ['diff', '--no-renames', '-z', ...args, `${base}...HEAD`], { cwd: wt })).stdout)
+      const fresh = new Set(await diff('--name-only', '--diff-filter=A'))
+      const grants = (path) => { try { return /^may_edit_tests:/m.test(readFileSync(join(wt, path), 'utf8')) } catch { return true } }
+      const files = (await diff('--numstat')).map((l) => {
+        const [a, d, ...name] = l.split('\t')
+        const path = name.join('\t')
+        return { path, lines: (Number(a) || 0) + (Number(d) || 0), newTask: fresh.has(path) && /^harness\/graph\/[^/]+\.md$/.test(path) && !grants(path) }
+      })
       const added = (await run('git', ['diff', '-U0', `${base}...HEAD`], { cwd: wt })).stdout.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n')
       return reviewNeeded({ task: t, files, added, settings })
     }

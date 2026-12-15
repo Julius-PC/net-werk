@@ -17,6 +17,9 @@ export const git = (root, args) => execFileSync('git', args, { cwd: root, encodi
 /** git in `root`, or null if it fails. */
 export const tryGit = (root, args) => { try { return git(root, args) } catch { return null } }
 
+/** The fields of git output asked for with -z: file names as they are, never quoted or escaped. */
+export const fields = (out) => String(out ?? '').split('\0').filter(Boolean)
+
 /** The repo's shared git folder: the same for the main checkout and every worktree. */
 export const commonDir = (cwd) => git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
 

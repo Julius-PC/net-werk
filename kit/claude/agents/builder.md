@@ -22,8 +22,10 @@ builders working on other tasks at the same time cannot get in your way. (From t
 ## Build
 
 - Implement exactly this task. If you find work that belongs to another task, add a new task
-  file in `harness/graph/` instead of doing it.
-- Do not edit existing task files: the runner owns their status.
+  file in `harness/graph/` instead of doing it (without `may_edit_tests`: only the planner grants that).
+- Do not edit existing task files: the runner owns their status. Do not change the harness itself
+  (`harness/bin`, `harness/workflow.json`, its prompts, schema and notes, or `.claude/`) unless the
+  task says to: such a branch always waits for a person to approve it.
 - **Write the tests yourself**, before or with the code: at least one per acceptance line a test
   can check, named after the line, in the project's framework and folders. Anything the project
   rules call critical (privacy, money, secrets, auth) gets a test that fails if the rule breaks.

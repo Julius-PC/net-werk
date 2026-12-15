@@ -16,7 +16,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
-import { git } from './proc.mjs'
+import { fields, git } from './proc.mjs'
 import { HARNESS_OWN, LOCKFILES } from './settings.mjs'
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.nuxt', '.svelte-kit', 'dist', 'build', 'coverage', '.turbo', '.cache'])
@@ -51,9 +51,10 @@ export function walkCode(root, dirs = ['.']) {
 export function changedFiles(root, base) {
   let from
   try { from = git(root, ['merge-base', 'HEAD', base]) } catch { return null }
-  const diff = git(root, ['diff', '--name-only', from])
-  const added = git(root, ['ls-files', '--others', '--exclude-standard'])
-  return [...new Set(`${diff}\n${added}`.split('\n').filter(Boolean))]
+  return [...new Set([
+    ...fields(git(root, ['diff', '--name-only', '--no-renames', '-z', from])),
+    ...fields(git(root, ['ls-files', '--others', '--exclude-standard', '-z'])),
+  ])]
 }
 
 /** The "paths" aliases of tsconfig.json or jsconfig.json at `root`: [[prefix, [target dirs]]]. */
