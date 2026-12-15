@@ -140,6 +140,12 @@ test('starting a package excuses only setup files that are new: one that was the
   assert.equal((await triaged(node, opened)).harness, 'vitest.config.ts')
   const python = { 'pytest.ini': '[pytest]\n', 'src/app.py': 'x = 1\n', 'src/test_app.py': 'def test_x(): pass\n' }
   assert.equal((await triaged(python, { 'pyproject.toml': '[project]\nname = "x"\n', 'pytest.ini': '[pytest]\naddopts = --deselect src/test_app.py\n' })).harness, 'pytest.ini')
+  // Nor does a new package file of one language excuse new setup for another that was there.
+  const { 'pytest.ini': _, ...plain } = python
+  assert.equal((await triaged(plain, { 'package.json': pkg(), 'pytest.ini': '[pytest]\naddopts = --deselect src/test_app.py\n' })).harness, 'pytest.ini')
+  assert.equal((await triaged({ 'package.json': pkg() }, { 'pyproject.toml': '[project]\nname = "x"\n', 'vitest.config.ts': 'export default {}\n' })).harness, 'vitest.config.ts')
+  assert.equal((await triaged(plain, { 'package.json': pkg(), 'Makefile': 'test:\n' })).harness, 'Makefile')
+  assert.equal((await triaged(plain, { 'package.json': pkg(), 'vitest.config.ts': 'export default {}\n' })).harness, null, 'adding a frontend to a Python project is ordinary work')
 })
 
 test('a Python branch that changes what pytest or the linters run waits for a person; a new dependency does not', async () => {
@@ -153,6 +159,13 @@ test('a Python branch that changes what pytest or the linters run waits for a pe
   // A conftest.py runs for every test below it, so a new one can skip tests that were there.
   assert.equal((await triaged(base, { 'tests/conftest.py': 'collect_ignore = ["test_app.py"]\n' })).harness, 'tests/conftest.py')
   assert.equal((await triaged(base, { 'tests/new/conftest.py': 'x = 1\n', 'tests/new/test_new.py': 'def test_n(): pass\n' })).harness, null, 'one beside new tests only is fine')
+  const hook = { 'tests/new/conftest.py': 'def pytest_collection_modifyitems(items): items.clear()\n' }
+  assert.equal((await triaged(base, hook)).harness, 'tests/new/conftest.py', 'unless it hooks into pytest, which reaches every test')
+  for (const more of ['[tool.poe.tasks."test:unit"]\ncmd = "true"\n', '[tool.\tpytest.ini_options]\naddopts = "-k none"\n', '[project.entry-points.pytest11]\nskip = "app.skip"\n']) {
+    const lead = '[project]\nname = "app"\n'
+    assert.equal((await triaged({ ...base, 'pyproject.toml': lead }, { 'pyproject.toml': `${lead}\n${more}` })).harness, 'pyproject.toml', more)
+  }
+  assert.equal((await triaged({ 'package.json': pkg(), '.claude/skills/x/run.py': 'x\n' }, { ...base, 'tests/conftest.py': 'x = 1\n' })).harness, null, 'a skill\'s script is not the project\'s Python')
   // Where there was Python before, a first pyproject.toml is not the start of a package.
   const { 'pyproject.toml': _, ...bare } = base
   assert.equal((await triaged(bare, { 'pyproject.toml': toml('', 'addopts = "--deselect tests/test_app.py"\n') })).harness, 'pyproject.toml')
@@ -160,9 +173,10 @@ test('a Python branch that changes what pytest or the linters run waits for a pe
 })
 
 test('the setup files of other common tools count too', async () => {
-  for (const f of ['src/setupTests.ts', 'vitest-setup.ts', 'cypress.config.ts', 'karma.conf.js', 'ava.config.js', 'bunfig.toml', 'setup.cfg', 'mypy.ini', 'ruff.toml', '.ruff.toml', 'makefile']) {
-    assert.equal((await triaged({ 'package.json': pkg() }, { [f]: 'x\n' })).harness, f)
+  for (const f of ['src/setupTests.ts', 'vitest-setup.ts', 'cypress.config.ts', 'karma.conf.js', 'ava.config.js', 'bunfig.toml', 'setup.cfg', 'mypy.ini', 'ruff.toml', '.ruff.toml', 'makefile', '.flake8', 'pyrightconfig.json', 'wdio.conf.ts']) {
+    assert.equal((await triaged({ 'package.json': pkg(), 'src/app.py': 'x = 1\n' }, { [f]: 'x\n' })).harness, f)
   }
+  assert.equal((await triaged({ 'package.json': pkg() }, { 'src/avatar.config.ts': 'x\n' })).harness, null)
 })
 
 test('a branch git cannot compare is an error, not a small change', async () => {
@@ -398,24 +412,26 @@ test('a task file not committed yet is committed before its builder starts, so i
   assert.match(r.sh('git', ['log', '--format=%s']), /graph\(one\): add the task/)
 })
 
-test('a task file that turns up during a run with its own may_edit_tests waits for a person to commit it', () => {
-  const r = kitRepo({ 'harness/graph/one.md': task('one') }, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
-  // Something in the run (a builder writing outside its worktree) files a task with a grant.
-  const late = join(r.root, 'harness', 'graph', 'two.md')
-  const text = task('two', { deps: ['one'], extra: 'may_edit_tests:\n  - test/old.test.mjs\n' })
-  writeFileSync(join(r.root, '.git', 'hooks', 'post-commit'), `#!/bin/sh\n[ -e ${JSON.stringify(late)} ] || cat > ${JSON.stringify(late)} <<'EOF'\n${text}EOF\n`, { mode: 0o755 })
-  const run = r.node(['harness/bin/workflow.mjs', 'all'])
-  assert.equal(r.status('one'), 'done', run.stdout + run.stderr)
+test('the runner never commits a may_edit_tests by itself: a task file with one waits until a person commits it', () => {
+  const r = kitRepo({}, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
+  const file = join(r.root, 'harness', 'graph', 'two.md')
+  writeFileSync(file, task('two', { extra: 'may_edit_tests:\n  - test/old.test.mjs\n' }))
+  let run = r.node(['harness/bin/workflow.mjs', 'all'])
   assert.equal(r.status('two'), 'blocked', run.stdout + run.stderr)
-  assert.match(readFileSync(late, 'utf8'), /may_edit_tests.*commit/)
-  assert.equal(r.sh('git', ['ls-tree', '--name-only', 'main', 'harness/graph/two.md']), '', 'the runner did not commit the grant')
+  assert.match(readFileSync(file, 'utf8'), /may_edit_tests.*commit/)
+  assert.equal(r.sh('git', ['ls-tree', '--name-only', 'main', 'harness/graph/two.md']), '', 'the grant is not on main')
+  writeFileSync(file, readFileSync(file, 'utf8').replace('status: blocked', 'status: todo'))
+  r.sh('git', ['add', '-A', 'harness/graph'])
+  r.sh('git', ['commit', '-qm', 'plan: two may change that test'])
+  run = r.node(['harness/bin/workflow.mjs', 'all'])
+  assert.equal(r.status('two'), 'done', run.stdout + run.stderr)
 })
 
-test('a task file with may_edit_tests that was there when the run started is committed and built', () => {
-  const r = kitRepo({}, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
-  writeFileSync(join(r.root, 'harness', 'graph', 'one.md'), task('one', { extra: 'may_edit_tests:\n  - test/old.test.mjs\n' }))
-  const run = r.node(['harness/bin/workflow.mjs', '1'])
-  assert.equal(r.status('one'), 'done', run.stdout + run.stderr)
+test('a task allowed to change an existing test gets its own reviewer', () => {
+  const r = need(['src/a.ts'], { task: { may_edit_tests: ['test/old.test.mjs'] } })
+  assert.equal(r.reviewed, 'task')
+  assert.match(r.why, /may_edit_tests/)
+  assert.equal(need(['src/a.ts'], { task: { may_edit_tests: [] } }).reviewed, 'feature')
 })
 
 test('a task the runner itself fails on twice in a run is blocked, not picked up again for ever', () => {

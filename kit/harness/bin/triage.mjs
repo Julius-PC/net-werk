@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
-import { HARNESS_OWN, LOCKFILES, MACHINERY, TOOL_SETUP } from './settings.mjs'
+import { HARNESS_OWN, LOCKFILES, MACHINERY, MAKEFILE, PYTHON_SETUP, TOOL_SETUP } from './settings.mjs'
 import { fields, run, tryGit } from './proc.mjs'
 
 /**
@@ -18,7 +18,7 @@ import { fields, run, tryGit } from './proc.mjs'
  *     (`newTask`: work the builder found) is allowed.
  *   - Sensitive (sign-in, personal data, money, keys: by path or by an added line): both.
  *   - Big (more than big_task.lines changed lines or big_task.files files): the reviewer.
- *   - Marked `review: task` by the planner: the reviewer.
+ *   - Marked `review: task` by the planner, or allowed to change an existing test: the reviewer.
  * Everything else is reviewed with its feature at converge. The harness's own files and lockfiles
  * do not count toward its size; a source file git cannot read as text makes it big. Returns the
  * flags stepApplies reads (`harness` is the file that changes the checks, or null), and one line
@@ -37,7 +37,7 @@ export function reviewNeeded({ task = {}, files = [], added = '', settings }) {
   const sensitive = machinery ? `it changes what checks the work (${machinery})` : path ? `it changes ${path}` : word ? `an added line mentions "${word}"` : null
   const { lines: maxLines, files: maxFiles } = settings.big_task
   const big = unread ? `${unread} cannot be read as text` : lines > maxLines ? `${lines} changed lines (over ${maxLines})` : counted.length > maxFiles ? `${counted.length} files (over ${maxFiles})` : null
-  const forced = task.review === 'task' ? 'the planner asked for its own review' : null
+  const forced = task.review === 'task' ? 'the planner asked for its own review' : task.may_edit_tests?.length ? 'its may_edit_tests lets it change an existing test' : null
   const every = settings.review === 'every-task'
   const security = !!machinery || settings.security === 'every-task' || (!!sensitive && settings.security !== 'off')
   const flags = { sensitive: !!sensitive, harness: machinery, big: !!big, forced: !!forced, every, security }
@@ -63,15 +63,15 @@ function filesTheChecksName(main, settings) {
 const checkParts = (pkg) => JSON.stringify(['scripts', 'jest', 'vitest', 'eslintConfig', 'babel', 'mocha', 'ava', 'c8', 'nyc'].map((k) => pkg[k] ?? null))
 
 // The sections of a pyproject.toml with no say in what a check runs: the package and its dependencies.
-const TOML_PLAIN = /^(project|build-system|dependency-groups|tool\.(poetry|uv))(\.|$)/
+const TOML_PLAIN = /^(project(?!\.entry-points\.pytest)|build-system|dependency-groups|tool\.(poetry(?!\.plugins\.pytest)|uv|setuptools|pdm\.dev-dependencies|hatch\.(build|version|metadata)))(\.|$)/
 
 /** A pyproject.toml without those sections: what is left decides what pytest and the linters run. A
  *  line it cannot place stays in, so a doubt goes to a person. */
 function tomlChecks(text) {
   let plain = false
   return (text ?? '').split('\n').map((l) => l.trim()).filter((l) => {
-    const section = l.match(/^\[{1,2}\s*([\w."' -]+?)\s*\]{1,2}\s*(#.*)?$/)?.[1]
-    if (section) plain = TOML_PLAIN.test(section.replace(/["' ]/g, ''))
+    const section = l.match(/^\[{1,2}([^\[\],={}]+)\]{1,2}\s*(#.*)?$/)?.[1]
+    if (section) plain = TOML_PLAIN.test(section.replace(/["'\s]/g, ''))
     return !plain && l && !l.startsWith('#')
   }).join('\n')
 }
@@ -98,17 +98,20 @@ export async function branchChanges({ cwd, base, commit, main, settings }) {
     const [before, after] = [parsed(at(from, path)), parsed(at(commit, path))]
     return !before || !after || checkParts(before) !== checkParts(after)
   }
-  const beside = (path, f) => posix.join(posix.dirname(path), f)
   // Python that was already in or under the folder of `path`: its tests ran with the setup they had.
-  const hadPython = (path) => fields(tryGit(cwd, ['ls-tree', '-r', '--name-only', '-z', from, '--', `${posix.dirname(path)}/`]) ?? '').some((p) => p.endsWith('.py'))
-  const startsPackage = (path) => isNew.has(beside(path, 'package.json')) || (isNew.has(beside(path, 'pyproject.toml')) && !hadPython(path))
+  const hadPython = (path) => fields(tryGit(cwd, ['ls-tree', '-r', '--name-only', '-z', from, '--', `${posix.dirname(path)}/`]) ?? '').some((p) => p.endsWith('.py') && !/^(\.claude|harness)\//.test(p))
+  const newNode = (path) => isNew.has(posix.join(posix.dirname(path), 'package.json'))
+  // May this branch write the setup file `path`, as the one that starts the package? Judged by the
+  // file's own language: a frontend added to a Python project does not excuse a new pytest.ini.
+  const startsWith = (path) => isNew.has(path) && (PYTHON_SETUP.test(path) ? !hadPython(path) : newNode(path) && !(MAKEFILE.test(path) && hadPython(path)))
   const changesSetup = (path) => {
-    if (TOOL_SETUP.test(path)) return !(isNew.has(path) && startsPackage(path))
+    if (TOOL_SETUP.test(path)) return !startsWith(path)
     switch (posix.basename(path)) {
       case 'package.json': return changesAPackageCheck(path)
       case 'pyproject.toml': return tomlChecks(at(from, path)) !== tomlChecks(at(commit, path)) && !(isNew.has(path) && !hadPython(path))
-      // It runs for every test below it, so a new one can skip tests that were there.
-      case 'conftest.py': return !isNew.has(path) || hadPython(path)
+      // It runs for every test below it, and its pytest hooks for every test of the run, so a new
+      // one can skip tests that were there.
+      case 'conftest.py': return !isNew.has(path) || hadPython(path) || (hadPython('conftest.py') && /pytest_/.test(at(commit, path) ?? 'pytest_'))
       default: return false
     }
   }

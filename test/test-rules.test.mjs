@@ -154,17 +154,19 @@ test('an expected result beside the source is guarded like a test: updating a sn
   }
 })
 
-test('existing tests and expected results are guarded wherever common tools keep them, whatever the case', () => {
+test('existing tests and expected results are guarded wherever common tools keep them', () => {
   const { pattern, protect } = testsOf(projectSettings(kitRepo().root))
   const guarded = (p) => pattern.test(p) || protect.test(p)
   for (const p of [
     'src/view.test.mjs.snapshot', 'src/v.snap', 'src/__fixtures__/total.json', 'src/view.spec.ts-snapshots/total.png',
     'src/__image_snapshots__/total-snap.png', 'src/__screenshots__/a.png', 'testdata/a.golden', 'src/test_app.py', 'src/app_test.py',
-    'conftest.py', 'pkg/total_test.go', 'src/card.cy.tsx', 'src/foo-test.js', 'src/test.js', 'src/test-a.js', 'src/X.TEST.ts',
+    'conftest.py', 'pkg/total_test.go', 'src/card.cy.tsx', 'src/foo-test.js', 'src/test.js', 'src/test-a.js',
     'Tests/AppTests/__Snapshots__/a.1.png', 'AppUITests/Login.swift', 'MilaTests/Score.swift', 'Sources/ScoreTests.swift', 'spec/models/user_spec.rb',
+    'polls/tests.py', 'src/tests.rs', 'src/foo_test.cc', 'app/FooTest.php', 'src/a.test.vue', 'src/app.e2e-spec.ts', 'unit-tests/a.js', 'golden/a.txt', 'test/cassettes/a.yaml', 'src/out.approved.txt',
   ]) assert.ok(guarded(p), p)
   for (const p of [
     'src/latest.js', 'src/contest.ts', 'contests/list.js', 'src/Latest.swift', 'src/__generated__/types.ts', 'src/snapshots.ts', 'specs/product.md', 'src/attest.go', 'src/protest.py', 'src/testimonials.tsx',
+    'Sources/AppAttest.swift', 'Sources/Fastest.swift', 'src/Protest.java', 'app/ab-tests/page.tsx', 'backtests/run.py', 'src/speed-test.tsx', 'src/db-snapshots/index.ts',
   ]) assert.ok(!guarded(p), `${p} is ordinary code`)
 })
 

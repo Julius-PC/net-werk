@@ -14,18 +14,20 @@ export const SENSITIVE_WORDS = String.raw`\b(password|passwd|secret|api[_-]?key|
 export const TEST_FILE = String.raw`\.(test|spec)\.[cm]?[jt]sx?$`
 // What else the test-edits gate guards, when the project does not say: tests of other tools and
 // languages, test helpers, fixtures, and expected results (snapshots, golden files, screenshots).
-// Read without case. A false alarm costs a line in may_edit_tests; a miss lets broken code through.
+// A false alarm costs a line in may_edit_tests; a miss lets broken code through.
 export const TEST_GUARD = [
-  String.raw`(^|/)(test|spec|e2e|cypress|testdata|fixtures|[\w.-]*(?<!con)tests|__\w*(tests?|snapshots?|screenshots?|mocks?|fixtures?)__)/`,
-  String.raw`-snapshots/`, String.raw`\.(snap|snapshot|storyshot|golden)$`,
-  String.raw`\.(test|spec|cy|e2e)\.[cm]?[jt]sx?$`, String.raw`(^|/)test([-_][^/]*)?\.[cm]?[jt]sx?$`, String.raw`[-_]test\.[cm]?[jt]sx?$`,
-  String.raw`(^|/)(conftest|test_[^/]*|[^/]*_test)\.py$`, String.raw`_(test|spec)\.(go|rb|exs|dart)$`, String.raw`(?<!la|con)tests?\.(swift|java|kts?|cs)$`,
+  String.raw`(^|/)([Tt]ests?|[Ss]pec|e2e|cypress|testdata|fixtures|[Gg]olden|cassettes|\w*Tests|(unit|integration|functional|acceptance|smoke|api|ui|e2e)[-_]tests?)/`,
+  String.raw`(^|/)__\w*([Tt]ests?|[Ss]napshots?|[Ss]creenshots?|[Mm]ocks?|[Ff]ixtures?)__/`,
+  String.raw`\.[cm]?[jt]sx?-snapshots/`, String.raw`\.(snap|snapshot|storyshot|golden|approved\.\w+)$`,
+  String.raw`\.(test|spec|cy|e2e|e2e-spec)\.([cm]?[jt]sx?|vue|svelte)$`, String.raw`(^|/)test([-_][^/]*)?\.[cm]?[jt]sx?$`, String.raw`(-test\.[cm]?[jt]s|_test\.[cm]?[jt]sx?)$`,
+  String.raw`(^|/)(conftest|tests?|test_[^/]*|[^/]*_tests?)\.py$`, String.raw`(^|/)tests?\.rs$`, String.raw`_(test|spec)\.(go|rb|exs|dart|rs|cc|cpp)$`,
+  String.raw`Tests\.swift$`, String.raw`Tests?\.(java|kts?|cs|scala|php)$`,
 ].join('|')
 
 // Files the harness writes for itself; they change no test and do not count toward a task's size.
 export const HARNESS_OWN = /^harness\/(graph|runs|features)\/|^harness\/converge\.json$/
 // Lockfiles: they change with any added package and do not count toward a task's size.
-export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$/
+export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|(uv|poetry|pdm)\.lock)$/
 // The harness's own machinery: its gates and scripts, settings, schema, prompts and agents, the
 // feature notes every builder reads, and the converge record. A builder that changes any of these
 // could loosen the checks for itself and every later task, so a branch that does always gets a
@@ -41,13 +43,15 @@ export const MACHINERY = new RegExp([
 ].join('|'))
 
 // The setup of the test, type and lint tools. Machinery too, except a new file in the branch that
-// starts the package (its package.json or pyproject.toml is new there): that one has to write them.
-// package.json and pyproject.toml hold such setup beside the dependencies: triage.mjs compares
-// those parts.
+// starts the package: that one has to write them. package.json and pyproject.toml hold such setup
+// beside the dependencies: triage.mjs compares those parts.
+export const PYTHON_SETUP = /(^|\/)(\.?(pytest|tox|mypy)\.(ini|toml)|setup\.cfg|\.?ruff\.toml|\.coveragerc|\.flake8|pyrightconfig\.json)$/
+export const MAKEFILE = /(^|\/)(GNU)?[Mm]akefile$/
 export const TOOL_SETUP = new RegExp([
-  String.raw`(^|\/)(vitest|jest|playwright|cypress|ava|vite|babel|eslint)[\w.-]*\.config\.`, String.raw`(^|\/)\.(eslintrc|mocharc|babelrc|swcrc)`,
-  String.raw`(^|\/)[tj]sconfig[\w.-]*\.json$`, String.raw`(^|\/)((pytest|tox|mypy)\.ini|setup\.cfg|\.?ruff\.toml|bunfig\.toml)$`,
-  String.raw`(^|\/)((vitest|jest)[.-](setup|workspace)|setupTests|karma\.conf)\.`, String.raw`(^|\/)biome\.jsonc?$`, String.raw`(^|\/)(GNU)?[Mm]akefile$`,
+  PYTHON_SETUP.source, MAKEFILE.source,
+  String.raw`(^|\/)((vitest|jest|playwright|cypress|vite|babel|eslint)[\w.-]*|ava)\.config\.`, String.raw`(^|\/)\.(eslintrc|oxlintrc|mocharc|babelrc|swcrc)`,
+  String.raw`(^|\/)[tj]sconfig[\w.-]*\.json$`, String.raw`(^|\/)(biome\.jsonc?|bunfig\.toml)$`,
+  String.raw`(^|\/)((vitest|jest)[.-](setup|workspace)|setupTests|(karma|wdio)\.conf)\.`,
 ].join('|'))
 
 // How packages are installed when settings.packages does not say.
@@ -124,7 +128,7 @@ export function testsOf(settings) {
     run: t.run ?? null,
     full: t.full ?? t.run ?? null,
     pattern: new RegExp(t.pattern ?? TEST_FILE),
-    protect: t.protect ? new RegExp(t.protect) : new RegExp(TEST_GUARD, 'i'),
+    protect: new RegExp(t.protect ?? TEST_GUARD),
     dirs: t.dirs ?? ['.'],
     full_triggers: (t.full_triggers ?? []).map((r) => new RegExp(r)),
   }
