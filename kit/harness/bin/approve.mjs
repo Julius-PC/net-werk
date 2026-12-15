@@ -5,14 +5,17 @@
 //   node harness/bin/approve.mjs <task>                      merge wf/<task> into the current branch
 //   node harness/bin/approve.mjs <task> --send-back "note"   back to todo; the branch is kept
 //
-// Nothing is pushed. The decision is also written to the run that left the task waiting, so
+// Approving merges the task as a batch of one (batch-merge.mjs): merged with the current branch
+// in a throwaway worktree, the full suite run once there, and landed only if it passes. Nothing is pushed. The decision is also written to the run that left the task waiting, so
 // net-werk shows who approved what.
 
 import { readdirSync, existsSync, readFileSync, appendFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
-import { mergeBranch } from './workflow.mjs'
+import { runBatch } from './batch-merge.mjs'
+import { prepareWorktree } from './workflow.mjs'
+import { projectSettings } from './settings.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 process.chdir(ROOT)
@@ -21,8 +24,7 @@ const fail = (msg) => { console.error(`✗ ${msg}`); process.exit(1) }
 if (!id) fail('usage: approve.mjs <task> [--send-back "note"]')
 
 const graph = (...args) => execFileSync('node', ['harness/bin/graph.mjs', ...args], { encoding: 'utf8' })
-const brief = graph('brief', id)
-const field = (name) => brief.match(new RegExp(`^${name}:\\s+(.*)$`, 'm'))?.[1]
+if (!existsSync(join(ROOT, 'harness', 'graph', `${id}.md`))) fail(`no such task: ${id}`)
 const file = readFileSync(join(ROOT, 'harness', 'graph', `${id}.md`), 'utf8')
 const status = file.match(/^status:\s*(\S+)/m)?.[1]
 if (status !== 'approve') fail(`${id} is '${status}', not waiting for approval`)
@@ -52,8 +54,15 @@ if (flag === '--send-back') {
   record({ decision: 'sent back', note })
   console.log(`↺ ${id} → todo (the branch ${branch} is kept; the next builder continues from it)`)
 } else {
-  const res = await mergeBranch(id, field('title') ?? id, branch, join(ROOT, 'harness', '.worktrees', id), 'Built and reviewed by the workflow, approved by hand,')
-  if (!res.ok) fail(res.note)
-  record({ decision: 'approved', commit: res.commit })
-  console.log(`✓ ${id} merged (${res.commit})`)
+  if (branch !== `wf/${id}`) fail(`${id} is on ${branch}; approve merges wf/${id} only`)
+  const settings = projectSettings(ROOT)
+  const base = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim()
+  const res = await runBatch([id], {
+    root: ROOT, base, minutes: settings.checks_timeout_minutes, say: (l) => console.log(l),
+    prepare: (wt) => prepareWorktree(id, wt, { settings, say: (l) => console.log(l) }),
+  })
+  if (!res.merged.length) fail(`${id} was not merged: ${res.sentBack[0]?.failing.join('; ') ?? 'the base kept moving; approve it again'}`)
+  const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+  record({ decision: 'approved', commit })
+  console.log(`✓ ${id} merged (${commit})`)
 }

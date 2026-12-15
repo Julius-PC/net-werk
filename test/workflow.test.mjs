@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, cpSync, mkdirSync, writeFileSync, readFileSync, chmodSync, readdirSync } from 'node:fs'
+import { mkdtempSync, cpSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +13,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit, stepApplies, resumePoint } from '../kit/harness/bin/workflow.mjs'
 import { instancesFrom, loadWorkflow, parseLastRun } from '../lib/project.mjs'
 import { controls } from '../lib/control.mjs'
+import { fakeClaude } from './fake-claude.mjs'
 
 const KIT = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit')
 const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
@@ -20,8 +21,9 @@ const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 
 /* ---------- the runner's choices ------------------------------------------------ */
 
 test('a step with one way out takes it; a branch follows its outcome', () => {
-  assert.equal(nextEdge(WORKFLOW, 'research', 'done').to, 'design')
-  assert.equal(nextEdge(WORKFLOW, 'design', 'done').to, 'tests')
+  assert.equal(nextEdge(WORKFLOW, 'start', 'done').to, 'build')
+  assert.equal(nextEdge(WORKFLOW, 'build', 'done').to, 'checks')
+  assert.equal(nextEdge(WORKFLOW, 'checks', 'pass').to, 'review')
   assert.equal(nextEdge(WORKFLOW, 'review', 'pass').to, 'security')
   const back = nextEdge(WORKFLOW, 'review', 'fail')
   assert.equal(back.to, 'build')
@@ -32,24 +34,24 @@ test('a step with one way out takes it; a branch follows its outcome', () => {
 })
 
 test('a step with phases runs only for tasks in those phases; the designer runs for UI work', () => {
-  const design = WORKFLOW.steps.find((s) => s.agent === 'designer')
-  assert.ok(design, 'the kit workflow has a designer step')
+  const design = WORKFLOW.feature_steps.find((s) => s.agent === 'designer')
+  assert.ok(design, 'the kit workflow has a feature designer step')
   assert.ok(stepApplies(design, 'ui'))
   assert.ok(!stepApplies(design, 'api'))
   assert.ok(!stepApplies(design, null), 'a task with no phase skips a phase-only step')
   assert.ok(stepApplies({ id: 'build' }, 'api'), 'a step without phases runs for every task')
+  assert.ok(!stepApplies({ id: 'review', only_if: ['sensitive', 'big'] }, 'api', { big: false }), 'an only_if step needs one of its flags')
+  assert.ok(stepApplies({ id: 'review', only_if: ['sensitive', 'big'] }, 'api', { big: true }))
   const designer = readFileSync(join(KIT, 'claude', 'agents', 'designer.md'), 'utf8')
   assert.match(designer, /never changes code/i)
-  assert.match(designer, /<task>-design\.md/)
+  assert.match(designer, /harness\/features\/<feature>\/design\.md/)
 })
 
 test('a task picked up after a stopped run carries on after its finished agent steps, never past a review', () => {
   const end = (step, result) => ({ event: 'step-end', task: 'a', step, result })
-  assert.deepEqual(resumePoint(WORKFLOW, [end('research', 'done'), end('design', 'done'), end('tests', 'done'), end('build', 'done'), end('checks', 'pass')]),
-    { skipped: ['research', 'design', 'tests', 'build'], from: 'checks' })
-  assert.deepEqual(resumePoint(WORKFLOW, [end('research', 'done'), end('design', 'skipped')]), { skipped: ['research', 'design'], from: 'tests' })
-  assert.deepEqual(resumePoint(WORKFLOW, [end('research', 'failed')]), { skipped: [], from: null }, 'nothing finished: start over')
-  const failedReview = [end('research', 'done'), end('design', 'done'), end('tests', 'done'), end('build', 'done'), end('checks', 'pass'), end('review', 'fail'), end('build', 'done')]
+  assert.deepEqual(resumePoint(WORKFLOW, [end('build', 'done'), end('checks', 'pass')]), { skipped: ['build'], from: 'checks' })
+  assert.deepEqual(resumePoint(WORKFLOW, [end('build', 'failed')]), { skipped: [], from: null }, 'nothing finished: start over')
+  const failedReview = [end('build', 'done'), end('checks', 'pass'), end('review', 'fail'), end('build', 'done')]
   assert.equal(resumePoint(WORKFLOW, failedReview).from, 'checks', 'a rebuilt task is checked and reviewed again')
 })
 
@@ -129,7 +131,7 @@ test('events fold into one instance per task', () => {
 
 /* ---------- a throwaway project ------------------------------------------------------ */
 
-function project({ simulate } = {}) {
+function project({ simulate, extra = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'net-werk-wf-'))
   const sh = (cmd, args) => execFileSync(cmd, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   sh('git', ['init', '-q', '-b', 'main'])
@@ -138,7 +140,7 @@ function project({ simulate } = {}) {
   cpSync(join(KIT, 'harness'), join(root, 'harness'), { recursive: true })
   mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
   const task = (id, status, deps = [], owner = 'agent', phase = 'core') => writeFileSync(join(root, 'harness', 'graph', `${id}.md`),
-    `---\nid: ${id}\ntitle: Do the ${id} part\nphase: ${phase}\nstatus: ${status}\nowner: ${owner}\ndepends_on: [${deps.join(', ')}]\nacceptance:\n  - it works as described\n---\n\nBrief.\n`)
+    `---\nid: ${id}\ntitle: Do the ${id} part\nphase: ${phase}\nstatus: ${status}\nowner: ${owner}\ndepends_on: [${deps.join(', ')}]\n${extra[id] ?? ''}acceptance:\n  - it works as described\n---\n\nBrief.\n`)
   task('base', 'done')
   task('alpha', 'todo', ['base'])
   task('beta', 'todo', ['base'])
@@ -184,7 +186,7 @@ test('claimed_by goes when a task leaves doing and review', () => {
 })
 
 test('a whole simulated run: parallel, a failed review retried, one task waiting for you', () => {
-  const p = project({ simulate: { fail_review: ['beta'], sensitive: ['gamma'] } })
+  const p = project({ simulate: { fail_review: ['beta'], sensitive: ['gamma'] }, extra: { beta: 'review: task\n' } })
   const run = spawnSync('node', ['harness/bin/workflow.mjs', '10'], { cwd: p.root, encoding: 'utf8', timeout: 60000 })
   assert.equal(run.status, 0, run.stderr)
   assert.match(run.stdout, /nothing left for the agent — stopping\./)
@@ -213,13 +215,17 @@ test('a whole simulated run: parallel, a failed review retried, one task waiting
   assert.ok(at('delta', 'task-start') > at('beta', 'task-end'))
   assert.ok(at('gamma', 'task-start') < at('alpha', 'task-end'), 'alpha, beta and gamma ran side by side')
 
-  // gamma is UI work, so the designer ran for it and wrote a note; alpha is not, so it skipped.
-  const designEnd = (task) => events.find((e) => e.task === task && e.event === 'step-end' && e.step === 'design')
-  assert.equal(designEnd('gamma').result, 'done')
-  assert.equal(designEnd('alpha').result, 'skipped')
-  assert.ok(readFileSync(join(p.root, 'harness/runs', runDir, 'notes', 'gamma-design.md'), 'utf8').includes('design'))
-  assert.equal(byTask.alpha.steps.design.state, 'skipped')
-  assert.equal(byTask.gamma.steps.design.state, 'done')
+  // alpha is small and not sensitive: no reviewer of its own. gamma is sensitive: reviewer and
+  // security reviewer. beta was marked review: task, and its first review failed.
+  const stepEnd = (task, step) => events.findLast((e) => e.task === task && e.event === 'step-end' && e.step === step)
+  assert.equal(stepEnd('alpha', 'review').result, 'skipped')
+  assert.match(stepEnd('alpha', 'review').note, /reviewed with its feature at converge/)
+  assert.equal(stepEnd('alpha', 'security').result, 'skipped')
+  assert.equal(stepEnd('gamma', 'review').result, 'pass')
+  assert.equal(stepEnd('gamma', 'security').result, 'pass')
+  assert.equal(stepEnd('beta', 'review').result, 'pass')
+  assert.equal(byTask.alpha.steps.review.state, 'skipped')
+  assert.ok(events.some((e) => e.event === 'batch-end' && e.merged.includes('alpha')), 'alpha landed in a batch')
 
   // You approve gamma: merged, done, recorded in the run.
   const ok = spawnSync('node', ['harness/bin/approve.mjs', 'gamma'], { cwd: p.root, encoding: 'utf8' })
@@ -250,72 +256,34 @@ test('the play button offers workflow mode only when the project has one', () =>
 
 /* ---------- the real agent path, with a stand-in for the claude CLI ---------------- */
 
-// A fake `claude` on PATH: it reads the prompt the runner gives it, does the agent's part (a
-// note, a commit, a verdict) and prints stream-json like the real CLI. This runs the code the
-// simulated demo skips: spawning claude, the log file, the arguments, reading the result.
-const FAKE_CLAUDE = `#!/usr/bin/env node
-const { appendFileSync, writeFileSync, mkdirSync } = require('node:fs')
-const { execFileSync } = require('node:child_process')
-const args = process.argv.slice(2)
-const prompt = args[args.indexOf('-p') + 1] ?? ''
-appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify(args.filter((a) => a !== prompt)) + '\\n')
-const task = (prompt.match(/Task \\x60([a-z0-9-]+)\\x60/) ?? [])[1]
-// Like the real CLI, it may write outside its working folder only into a folder given by --add-dir.
-const added = args.flatMap((a, i) => (args[i - 1] === '--add-dir' ? [a] : []))
-const notePath = (re) => {
-  const p = (prompt.match(re) ?? [])[1]
-  if (!added.some((d) => p.startsWith(d + '/'))) throw new Error('write denied: ' + p)
-  return p
-}
-let text = 'done'
-if (/You are the researcher/.test(prompt)) writeFileSync(notePath(/Write your note to: (\\S+)/), 'research')
-if (/You are the designer/.test(prompt)) writeFileSync(notePath(/Write your design note to: (\\S+)/), 'design: two columns')
-if (/You are the builder/.test(prompt)) {
-  mkdirSync('src', { recursive: true })
-  writeFileSync('src/' + task + '.txt', 'built\\n')
-  execFileSync('git', ['add', 'src'])
-  execFileSync('git', ['commit', '-qm', 'build(' + task + '): fake'])
-}
-if (/You are the (security )?reviewer/.test(prompt)) text = '\\x60\\x60\\x60json\\n{"verdict": "pass", "sensitive": false, "findings": []}\\n\\x60\\x60\\x60'
-console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'echo working' } }] } }))
-console.log(JSON.stringify({ type: 'result', subtype: 'success', result: text, total_cost_usd: 0.01, num_turns: 2 }))
-`
 
-test('a real run through a stand-in claude: logs, budget, design notes, merges', () => {
-  const p = project()
+test('a real run through a stand-in claude: logs, budget, a reviewer when asked, merges', () => {
+  const p = project({ extra: { beta: 'review: task\n' } })
   cpSync(join(KIT, 'claude', 'agents'), join(p.root, '.claude', 'agents'), { recursive: true })
   p.sh('git', ['add', '-A'])
   p.sh('git', ['commit', '-qm', 'agents'])
-  const bin = mkdtempSync(join(tmpdir(), 'net-werk-fake-claude-'))
-  writeFileSync(join(bin, 'claude'), FAKE_CLAUDE)
-  chmodSync(join(bin, 'claude'), 0o755)
-  const calls = join(bin, 'calls.jsonl')
-  writeFileSync(calls, '')
-  const run = spawnSync('node', ['harness/bin/workflow.mjs', '10'], {
-    cwd: p.root, encoding: 'utf8', timeout: 120000,
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: calls },
-  })
+  const fake = fakeClaude()
+  const run = spawnSync('node', ['harness/bin/workflow.mjs', '10'], { cwd: p.root, encoding: 'utf8', timeout: 120000, env: fake.env })
   assert.equal(run.status, 0, run.stderr)
   assert.doesNotMatch(run.stdout, /✗/, run.stdout)
   for (const id of ['alpha', 'beta', 'gamma', 'delta']) assert.equal(p.status(id), 'done', `${id}\n${run.stdout}`)
 
-  const argv = readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
-  assert.ok(argv.every((a) => a.includes('--max-budget-usd') && a.includes('--model')), 'every agent gets a model and a spend limit')
-  assert.ok(argv.some((a) => a.includes('--disallowedTools')), 'reviewers run without write tools')
-  assert.ok(argv.every((a) => a.includes('--add-dir')), 'every agent can reach the run notes')
+  const calls = fake.calls()
+  assert.ok(calls.every((c) => c.args.includes('--max-budget-usd') && c.args.includes('--model')), 'every agent gets a model and a spend limit')
+  assert.ok(calls.filter((c) => c.role === 'reviewer').every((c) => c.args.includes('--disallowedTools')), 'reviewers run without write tools')
+  assert.ok(calls.every((c) => c.args.includes('--add-dir')), 'every agent can reach the run notes')
+  assert.deepEqual(calls.filter((c) => c.role === 'reviewer').map((c) => c.task), ['beta'], 'only the task marked review: task had a reviewer')
 
   const runDir = join(p.root, 'harness', 'runs', readdirSync(join(p.root, 'harness', 'runs'))[0])
-  assert.equal(readFileSync(join(runDir, 'notes', 'gamma-design.md'), 'utf8'), 'design: two columns')
   const logs = readdirSync(join(runDir, 'agents'))
   assert.ok(logs.includes('gamma-build-1.log'))
   assert.match(readFileSync(join(runDir, 'agents', 'gamma-build-1.log'), 'utf8'), /echo working/, 'the agent log shows its tool calls')
-  assert.ok(!logs.some((f) => f.startsWith('alpha-design')), 'no designer session for a task outside its phases')
   assert.equal(p.sh('git', ['status', '--porcelain']).trim(), '')
 })
 
-test('after a stopped run, a built task resumes at its gates with its design note, not from the start', () => {
-  const p = project({ simulate: {} })
-  // An earlier run designed, tested and built alpha on wf/alpha, then stopped during its review.
+test('after a stopped run, a built task resumes at its gates, not from the start', () => {
+  const p = project({ simulate: {}, extra: { alpha: 'review: task\n' } })
+  // An earlier run built alpha on wf/alpha, then stopped during its review.
   p.sh('git', ['branch', 'wf/alpha'])
   p.sh('git', ['worktree', 'add', '-q', join(p.root, 'harness', '.worktrees', 'alpha'), 'wf/alpha'])
   const wt = join(p.root, 'harness', '.worktrees', 'alpha')
@@ -323,10 +291,9 @@ test('after a stopped run, a built task resumes at its gates with its design not
   execFileSync('git', ['add', 'built.txt'], { cwd: wt })
   execFileSync('git', ['commit', '-qm', 'build(alpha): earlier run'], { cwd: wt })
   const old = join(p.root, 'harness', 'runs', '20000101-000000')
-  mkdirSync(join(old, 'notes'), { recursive: true })
-  writeFileSync(join(old, 'notes', 'alpha-design.md'), 'the earlier design')
+  mkdirSync(old, { recursive: true })
   const ev = (step, result) => JSON.stringify({ t: '2000-01-01T00:00:00Z', event: 'step-end', run: '20000101-000000', task: 'alpha', step, result })
-  writeFileSync(join(old, 'events.jsonl'), [ev('research', 'done'), ev('design', 'done'), ev('tests', 'done'), ev('build', 'done'), ev('checks', 'pass')].join('\n') + '\n')
+  writeFileSync(join(old, 'events.jsonl'), [ev('build', 'done'), ev('checks', 'pass')].join('\n') + '\n')
   assert.equal(p.graph('set', 'alpha', 'doing', '--claim', 'w1', '--branch', 'wf/alpha').status, 0)
   p.sh('git', ['commit', '-qam', 'alpha was in doing when the run stopped'])
 
@@ -337,9 +304,8 @@ test('after a stopped run, a built task resumes at its gates with its design not
   const runDir = readdirSync(join(p.root, 'harness', 'runs')).filter((d) => d !== '20000101-000000')[0]
   const events = readFileSync(join(p.root, 'harness', 'runs', runDir, 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   const started = events.filter((e) => e.task === 'alpha' && e.event === 'step-start').map((e) => e.step)
-  assert.deepEqual(started.filter((s) => ['research', 'design', 'tests', 'build'].includes(s)), [], 'no finished agent step ran again')
-  assert.ok(started.includes('review') && started.includes('security'), 'it was reviewed again')
-  assert.equal(readFileSync(join(p.root, 'harness', 'runs', runDir, 'notes', 'alpha-design.md'), 'utf8'), 'the earlier design')
+  assert.deepEqual(started.filter((s) => s === 'build'), [], 'the finished build did not run again')
+  assert.ok(started.includes('checks') && started.includes('review'), 'it was checked and reviewed again')
   assert.match(p.sh('git', ['log', '--format=%s']), /task\(alpha\)/)
 })
 

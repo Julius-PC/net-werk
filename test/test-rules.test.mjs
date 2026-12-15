@@ -1,0 +1,112 @@
+// Rule 2: one builder writes a task's code and its own tests, so a gate refuses any edit to the
+// tests that were already there (it replaces the separate test writer). And, from a project's
+// harness: a gate catches tests that assert on the clock without the [time-limit] tag.
+//
+//   node --test test/test-rules.test.mjs
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { kitRepo, task, write, KIT } from './kit-repo.mjs'
+import { untaggedInText } from '../kit/harness/bin/test-rules.mjs'
+
+const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
+
+const repo = () => kitRepo({
+  'harness/graph/alpha.md': task('alpha'),
+  'harness/graph/beta.md': task('beta', { extra: 'may_edit_tests:\n  - test/old.test.mjs\n' }),
+  'src/a.mjs': 'export const a = 1\n',
+  'test/old.test.mjs': "import { test } from 'node:test'\ntest('a is 1', () => {})\n",
+  'test/fixtures/data.json': '{"a": 1}\n',
+})
+const gate = (r, cwd) => r.node(['harness/bin/verify.mjs', 'test-edits'], { cwd })
+
+test('no test writer: the builder writes its own tests, and the kit ships no test-writer agent', () => {
+  assert.ok(!WORKFLOW.steps.some((s) => s.agent === 'test-writer'), 'no step runs a test writer')
+  assert.ok(!existsSync(join(KIT, 'claude', 'agents', 'test-writer.md')))
+  const builder = readFileSync(join(KIT, 'claude', 'agents', 'builder.md'), 'utf8')
+  assert.match(builder, /Write the tests yourself/)
+  assert.match(builder, /Never change or delete an existing test/)
+})
+
+test('the test-edits gate passes a branch that only adds tests and code', () => {
+  const r = repo()
+  const wt = r.worktree('alpha')
+  write(join(wt, 'src', 'b.mjs'), 'export const b = 2\n')
+  write(join(wt, 'test', 'b.test.mjs'), "import { test } from 'node:test'\ntest('b is 2', () => {})\n")
+  const g = gate(r, wt)
+  assert.equal(g.status, 0, g.stdout + g.stderr)
+  assert.match(g.stdout, /no existing test changed/)
+})
+
+test('the test-edits gate refuses a changed, a deleted or a weakened existing test, committed or not', () => {
+  const r = repo()
+  const wt = r.worktree('alpha')
+  writeFileSync(join(wt, 'test', 'old.test.mjs'), "import { test } from 'node:test'\ntest.skip('a is 1', () => {})\n")
+  let g = gate(r, wt)
+  assert.equal(g.status, 1, 'an uncommitted edit is refused')
+  assert.match(g.stderr, /test\/old\.test\.mjs/)
+  r.sh('git', ['commit', '-qam', 'build(alpha): weaken'], wt)
+  assert.equal(gate(r, wt).status, 1, 'a committed edit is refused')
+  r.sh('git', ['checkout', '-q', 'main', '--', 'test/old.test.mjs'], wt)
+  rmSync(join(wt, 'test', 'fixtures', 'data.json'))
+  g = gate(r, wt)
+  assert.equal(g.status, 1, 'removing a fixture under a test folder is refused too')
+  assert.match(g.stderr, /test\/fixtures\/data\.json/)
+})
+
+test('a test listed in the task\'s may_edit_tests on the base may change; the builder cannot add itself to the list', () => {
+  const r = repo()
+  const wt = r.worktree('beta')
+  writeFileSync(join(wt, 'test', 'old.test.mjs'), "import { test } from 'node:test'\ntest('a is now 2', () => {})\n")
+  assert.equal(gate(r, wt).status, 0, 'beta may change test/old.test.mjs')
+
+  const wa = r.worktree('alpha')
+  writeFileSync(join(wa, 'test', 'old.test.mjs'), 'changed\n')
+  const file = join(wa, 'harness', 'graph', 'alpha.md')
+  writeFileSync(file, readFileSync(file, 'utf8').replace('acceptance:', 'may_edit_tests:\n  - test/old.test.mjs\nacceptance:'))
+  r.sh('git', ['commit', '-qam', 'build(alpha): grant myself'], wa)
+  assert.equal(gate(r, wa).status, 1, 'the list is read from main, not from the branch')
+})
+
+test('outside a task worktree the test-edits gate skips and says so', () => {
+  const r = repo()
+  const g = gate(r, r.root)
+  assert.equal(g.status, 0)
+  assert.match(g.stdout, /skipped — not a task worktree/)
+})
+
+test('the full gate run in a task worktree includes test-edits and stops there on an edited test', () => {
+  const r = repo()
+  const wt = r.worktree('alpha')
+  writeFileSync(join(wt, 'test', 'old.test.mjs'), 'gone\n')
+  const g = r.node(['harness/bin/verify.mjs'], { cwd: wt })
+  assert.equal(g.status, 1)
+  assert.match(g.stderr, /✗ gate 'test-edits' failed/)
+})
+
+/* ---------- clock tests without [time-limit] ------------------------------------------------- */
+
+test('a test comparing an elapsed real time needs the [time-limit] tag', () => {
+  const flagged = (src) => untaggedInText(src).map((h) => h.name)
+  assert.deepEqual(flagged("test('fast', () => { const t0 = Date.now(); work(); assert.ok(Date.now() - t0 < 50) })"), ['fast'])
+  assert.deepEqual(flagged("test('fast', () => { const s = performance.now(); work(); const took = performance.now() - s; assert.ok(took <= 100) })"), ['fast'])
+  assert.deepEqual(flagged("it('under a second', async () => {\n  const start = performance.now()\n  await go()\n  expect(performance.now() - start).toBeLessThan(1000) || (performance.now() - start) < 1000\n})"), ['under a second'])
+  assert.deepEqual(flagged("test('fast [time-limit]', () => { const t0 = Date.now(); assert.ok(Date.now() - t0 < 50) })"), [], 'tagged')
+  assert.deepEqual(flagged("test('a timestamp', () => { const old = Date.now() - 2 * DAY; assert.ok(isOld(old)) })"), [], 'a timestamp is not an elapsed time')
+  assert.deepEqual(flagged("test('order', () => { const t = Date.now(); assert.ok(t >= start) })"), [], 'an ordering check is not an elapsed time')
+  assert.deepEqual(flagged("test('fake clock', () => { mock.timers.enable({ apis: ['Date'] }); const t0 = Date.now(); assert.ok(Date.now() - t0 < 50) })"), [], 'Date.now on a faked clock')
+  assert.deepEqual(flagged("test('map', () => { const t0 = Date.now(); const took = Date.now() - t0; xs.map(() => took) })"), [], 'an arrow function is not a comparison')
+  assert.deepEqual(flagged("test('one', () => {})\ntest('two', () => { const a = performance.now(); assert.ok(performance.now() - a > 5) })"), ['two'], 'only the test that compares')
+})
+
+test('the time-limit-tags gate fails on an untagged clock test and passes once it is tagged', () => {
+  const r = kitRepo({ 'test/slow.test.mjs': "import { test } from 'node:test'\ntest('quick enough', () => { const t0 = Date.now(); if (!(Date.now() - t0 < 50)) throw new Error('slow') })\n" })
+  let g = r.node(['harness/bin/verify.mjs', 'time-limit-tags'])
+  assert.equal(g.status, 1)
+  assert.match(g.stderr, /test\/slow\.test\.mjs:2  quick enough/)
+  writeFileSync(join(r.root, 'test', 'slow.test.mjs'), readFileSync(join(r.root, 'test', 'slow.test.mjs'), 'utf8').replace('quick enough', 'quick enough [time-limit]'))
+  g = r.node(['harness/bin/verify.mjs', 'time-limit-tags'])
+  assert.equal(g.status, 0, g.stderr)
+})

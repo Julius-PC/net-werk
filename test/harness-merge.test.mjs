@@ -1,0 +1,198 @@
+// Rules 3 and 5, from a project's harness into the kit: the full suite once per merge batch (with
+// the [time-limit] tests only there), the checks step's time limit that stops the whole process
+// tree, load-aware slots, and a merged task's worktree removed with `git worktree prune`.
+//
+//   node --test test/harness-merge.test.mjs
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { kitRepo, task, write } from './kit-repo.mjs'
+import { batchDue, findBreakers, runBatch, removeTask } from '../kit/harness/bin/batch-merge.mjs'
+import { runGates, checksStep, gateFailureSummary, withFullRunLock, lockDir } from '../kit/harness/bin/checks.mjs'
+import { loadGate, pickTasks } from '../kit/harness/bin/workflow.mjs'
+
+const HOUR = 3_600_000
+
+/* ---------- when a batch starts --------------------------------------------------------- */
+
+test('a batch starts at its size, after its wait, or when nothing else can run; never empty', () => {
+  const t = (over) => batchDue({ queued: ['a'], oldestAt: 0, now: 10 * 60_000, size: 4, everyMs: HOUR, ...over })
+  assert.equal(t({ queued: [] }), false, 'nothing queued')
+  assert.equal(t({}), false, 'one task, ten minutes: wait for more')
+  assert.equal(t({ queued: ['a', 'b', 'c', 'd'] }), true, 'four queued')
+  assert.equal(t({ now: HOUR }), true, 'the oldest has waited the hour')
+  assert.equal(t({ idle: true }), true, 'nothing running and nothing can start: the queue is what everything waits on')
+})
+
+test('at high load a batch (one full run) waits, but not past two hours', () => {
+  const t = (now) => batchDue({ queued: ['a', 'b', 'c', 'd'], oldestAt: 0, now, size: 4, everyMs: HOUR, overloaded: true, idle: true })
+  assert.equal(t(HOUR), false)
+  assert.equal(t(2 * HOUR), true)
+})
+
+test('a failing batch is halved until the tasks that break it are found', async () => {
+  const bad = new Set(['c', 'f'])
+  const runs = []
+  const check = async (ids) => { runs.push(ids); return ids.some((i) => bad.has(i)) ? { ok: false, failing: [`${ids.find((i) => bad.has(i))} breaks`] } : { ok: true } }
+  const found = await findBreakers(['a', 'b', 'c', 'd', 'e', 'f'], check)
+  assert.deepEqual(found.map((f) => f.id), ['c', 'f'])
+  assert.deepEqual(found[0].failing, ['c breaks'])
+})
+
+/* ---------- one batch, on real git ---------------------------------------------------------- */
+
+function queuedRepo(ids, { clash = null } = {}) {
+  const files = Object.fromEntries(ids.map((id) => [`harness/graph/${id}.md`, task(id, { status: 'queued' })]))
+  const r = kitRepo({ ...files, 'shared.txt': 'one\n' })
+  for (const id of ids) {
+    const wt = r.worktree(id)
+    write(join(wt, 'src', `${id}.txt`), `${id}\n`)
+    if (clash?.includes(id)) writeFileSync(join(wt, 'shared.txt'), `${id} changed it\n`)
+    r.sh('git', ['add', '-A'], wt)
+    r.sh('git', ['commit', '-qm', `build(${id}): it`], wt)
+  }
+  return r
+}
+
+test('a passing batch lands on main by fast-forward with one full run, and the merged worktrees go', async () => {
+  const r = queuedRepo(['a', 'b'])
+  let suites = 0
+  const res = await runBatch(['a', 'b'], { root: r.root, base: 'main', suite: async () => { suites += 1; return { ok: true, stdout: '', stderr: '' } } })
+  assert.deepEqual(res.merged, ['a', 'b'])
+  assert.equal(suites, 1, 'the full suite ran once for the whole batch')
+  assert.equal(r.status('a'), 'done')
+  assert.match(r.sh('git', ['log', '--format=%s']), /task\(a\)[\s\S]*|task\(b\)/)
+  assert.ok(existsSync(join(r.root, 'src', 'a.txt')) && existsSync(join(r.root, 'src', 'b.txt')))
+  assert.ok(!existsSync(join(r.root, 'harness', '.worktrees', 'a')), "a's worktree is removed")
+  assert.doesNotMatch(r.sh('git', ['branch']), /wf\/a|batch\//, 'the task and batch branches are gone')
+  assert.equal(r.sh('git', ['worktree', 'list']).trim().split('\n').length, 1, 'only the main checkout is left')
+})
+
+test('the task that breaks the batch goes back to todo with the failing test named; the rest land', async () => {
+  const r = queuedRepo(['a', 'b', 'c'])
+  const suite = async (wt) => existsSync(join(wt, 'src', 'b.txt'))
+    ? { ok: false, stdout: 'not ok 3 - b breaks the totals\n', stderr: '' }
+    : { ok: true, stdout: '', stderr: '' }
+  const res = await runBatch(['a', 'b', 'c'], { root: r.root, base: 'main', suite })
+  assert.deepEqual(res.merged.sort(), ['a', 'c'])
+  assert.deepEqual(res.sentBack.map((s) => s.id), ['b'])
+  assert.equal(r.status('b'), 'todo')
+  assert.match(readFileSync(join(r.root, 'harness', 'graph', 'b.md'), 'utf8'), /b breaks the totals/)
+  assert.ok(existsSync(join(r.root, 'harness', '.worktrees', 'b')), "b's worktree stays for its next builder")
+})
+
+test('a task that does not merge with the others is sent back naming the clashing file', async () => {
+  const r = queuedRepo(['a', 'b'], { clash: ['a', 'b'] })
+  const res = await runBatch(['a', 'b'], { root: r.root, base: 'main', suite: async () => ({ ok: true, stdout: '', stderr: '' }) })
+  assert.deepEqual(res.merged, ['a'])
+  assert.match(res.sentBack[0].failing[0], /clash in shared\.txt/)
+})
+
+test('the default batch suite is verify.mjs --full --time-limits, and only it runs the [time-limit] tests', async () => {
+  const log = 'runs.log'
+  const r = queuedRepo(['a'])
+  const wf = JSON.parse(readFileSync(join(r.root, 'harness', 'workflow.json'), 'utf8'))
+  wf.settings.tests = { run: 'node count.mjs some', full: 'node count.mjs full' }
+  writeFileSync(join(r.root, 'harness', 'workflow.json'), JSON.stringify(wf))
+  writeFileSync(join(r.root, 'count.mjs'), `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(join(r.root, log))}, JSON.stringify({ args: process.argv.slice(2), skip: process.env.HARNESS_SKIP_TIME_LIMITS ?? null, all: process.env.HARNESS_TIME_LIMITS ?? null, opts: process.env.NODE_OPTIONS ?? '' }) + '\\n')\n`)
+  r.sh('git', ['add', '-A'])
+  r.sh('git', ['commit', '-qm', 'tests settings'])
+  const res = await runBatch(['a'], { root: r.root, base: 'main', minutes: 2 })
+  assert.deepEqual(res.merged, ['a'], JSON.stringify(res))
+  const runs = readFileSync(join(r.root, log), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(runs.length, 1)
+  assert.deepEqual(runs[0].args, ['full'], 'the whole suite')
+  assert.equal(runs[0].all, '1', 'with the [time-limit] tests')
+  assert.doesNotMatch(runs[0].opts, /test-skip-pattern/)
+
+  // A task's checks step, by contrast, leaves them out.
+  const wt = r.worktree('later')
+  write(join(wt, 'note.txt'), 'x\n')
+  const c = await checksStep({ wt, base: 'main', minutes: 2 })
+  assert.equal(c.outcome, 'pass', c.output)
+  const last = readFileSync(join(r.root, log), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+  assert.equal(last.skip, '1')
+  assert.match(last.opts, /--test-skip-pattern=\\\[time-limit\\\]/)
+})
+
+/* ---------- removing a merged task's copy ----------------------------------------------------- */
+
+test('a merged task\'s worktree and branch are removed and pruned; one with unsaved work is kept', async () => {
+  const r = kitRepo()
+  const wa = r.worktree('a')
+  const said = []
+  assert.equal(await removeTask(r.root, 'wf/a', wa, { say: (l) => said.push(l) }), true)
+  assert.ok(!existsSync(wa))
+  assert.doesNotMatch(r.sh('git', ['branch']), /wf\/a/)
+
+  const wb = r.worktree('b')
+  writeFileSync(join(wb, 'unsaved.txt'), 'work\n')
+  assert.equal(await removeTask(r.root, 'wf/b', wb, { say: (l) => said.push(l) }), false)
+  assert.ok(existsSync(join(wb, 'unsaved.txt')))
+  assert.match(said.join('\n'), /kept .*unsaved work/)
+
+  // A worktree folder deleted by hand: prune clears its entry, so its branch can go.
+  const wc = r.worktree('c')
+  rmSync(wc, { recursive: true, force: true })
+  assert.equal(await removeTask(r.root, 'wf/c', wc), true)
+  assert.doesNotMatch(r.sh('git', ['worktree', 'list']), /\/c\b/)
+  assert.doesNotMatch(r.sh('git', ['branch']), /wf\/c/)
+})
+
+/* ---------- the checks step's time limit --------------------------------------------------------- */
+
+test('gates past the time limit are stopped with every process they started, and count as failed', async () => {
+  const r = kitRepo()
+  const pidFile = join(r.root, 'grandchild.pid')
+  // verify.mjs stands in as a gate that starts a child that never ends.
+  writeFileSync(join(r.root, 'harness', 'bin', 'verify.mjs'), `import { spawn } from 'node:child_process'\nimport { writeFileSync } from 'node:fs'\nconst c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' })\nwriteFileSync(${JSON.stringify(pidFile)}, String(c.pid))\nsetInterval(() => {}, 1000)\n`)
+  const groups = new Set()
+  const t0 = Date.now()
+  const res = await runGates(r.root, [], { minutes: 0.02, groups, graceMs: 200 })
+  assert.equal(res.timedOut, true)
+  assert.equal(res.ok, false)
+  assert.ok(Date.now() - t0 < 20_000, 'it did not wait for the gates to end on their own')
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  let alive = true
+  for (let i = 0; i < 20 && alive; i++) { try { process.kill(pid, 0); await new Promise((s) => setTimeout(s, 100)) } catch { alive = false } }
+  assert.equal(alive, false, 'the gate\'s own child was stopped too')
+  assert.equal(groups.size, 0)
+  const step = await checksStep({ wt: r.root, base: 'main', minutes: 0.02, graceMs: 200 })
+  assert.equal(step.outcome, 'fail')
+  assert.match(step.findings, /ran over 0.02 minutes and were stopped/)
+})
+
+test('a failed checks run is summed up by gate, failing tests and last lines', () => {
+  const s = gateFailureSummary('▸ graph\n▸ tests\n\n✓ graph ok\n✗ tests\n\n✗ gate \'tests\' failed\nnode --test\nfailing tests:\nnot ok 2 - totals add up\n…\nboom\n')
+  assert.match(s, /^gate tests failed; failing tests: not ok 2 - totals add up; last lines: .*boom/)
+})
+
+test('one full run at a time across the repo: a second waits for the first', async () => {
+  const r = kitRepo()
+  const dir = lockDir(r.root)
+  const order = []
+  const slow = withFullRunLock(async () => { order.push('first in'); await new Promise((s) => setTimeout(s, 300)); order.push('first out') }, { dir, task: 'first', pollMs: 20 })
+  await new Promise((s) => setTimeout(s, 30))
+  const second = withFullRunLock(async () => { order.push('second in') }, { dir, task: 'second', pollMs: 20 })
+  await Promise.all([slow, second])
+  assert.deepEqual(order, ['first in', 'first out', 'second in'])
+})
+
+/* ---------- load-aware slots ---------------------------------------------------------------- */
+
+test('new tasks wait while the load per core is over the limit, and start again once it drops', () => {
+  let load = 30
+  const said = []
+  const over = loadGate({ max: 2, load: () => load, cores: () => 10, say: (l) => said.push(l) })
+  assert.equal(over(), true)
+  assert.equal(over(), true)
+  assert.equal(said.length, 1, 'one line when the hold starts, not one per check')
+  load = 12
+  assert.equal(over(), false)
+  assert.match(said[1], /starting tasks again/)
+  const settings = { parallel: 'auto', max_parallel: 3 }
+  assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings, started: 0, overloaded: true }), [], 'nothing new starts while overloaded')
+  assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings, started: 0, overloaded: false }), ['a', 'b'])
+})
