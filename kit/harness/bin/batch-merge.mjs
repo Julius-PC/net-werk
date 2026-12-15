@@ -54,7 +54,7 @@ function whatFailed(out) {
 
 /** The merge commit of `commit` (from `branch`) in the checkout `cwd`, with task `id` marked done in
  *  it. A failed merge is undone; `files` names the files that clashed. */
-export async function mergeCommit(id, title, { branch, commit = branch }, how, cwd) {
+export async function mergeCommit(id, title, { branch, commit }, how, cwd) {
   const m = await run('git', ['merge', '--no-ff', '--no-commit', commit], { cwd })
   if (!m.ok) {
     const files = (await run('git', ['diff', '--name-only', '--diff-filter=U'], { cwd })).stdout.split('\n').filter(Boolean)
@@ -93,8 +93,8 @@ export async function removeTask(root, branch, wt, { say = () => {} } = {}) {
  * is the full run; by default verify.mjs --full --time-limits under `minutes`, one full run at a
  * time across the repo. What merges is the commit that passed the task's checks (`checked:` in its
  * file), not whatever its branch points at by now; `commits` ({ id: commit }) names another, for an
- * approval. Returns the ids merged, the ids sent back with what failed, and the ids
- * left queued.
+ * approval; a task with neither is sent back. Returns the ids merged, the ids sent back with what
+ * failed, and the ids left queued.
  */
 export async function runBatch(ids, { root, base, minutes, commits = {}, groups = new Set(), graceMs, suite = null, prepare = async () => {}, lock = (f) => f(), say = () => {}, emit = () => {} }) {
   const runSuite = suite ?? ((wt) => withLock(lockDir(root), () => runGates(wt, ['--full', '--time-limits'], { minutes, groups, graceMs, env: { HARNESS_BASE: base } }), { task: 'the batch merge', say }))
@@ -116,7 +116,9 @@ export async function runBatch(ids, { root, base, minutes, commits = {}, groups 
     opened.push({ wt, branch })
     for (const id of subset) {
       const task = taskOf(id)
-      const m = await mergeCommit(id, task.title, { branch: `wf/${id}`, commit: commits[id] ?? task.checked }, 'Merged in a batch; the full suite passed on the batch', wt)
+      const commit = commits[id] ?? task.checked
+      if (!commit) return { ok: false, failing: [`${id} is queued with no commit marked as checked, so nothing says what may merge`] }
+      const m = await mergeCommit(id, task.title, { branch: `wf/${id}`, commit }, 'Merged in a batch; the full suite passed on the batch', wt)
       if (!m.ok) {
         const line = `${id} does not merge with ${base} and the tasks before it: ${m.files?.length ? `clash in ${m.files.join(', ')}` : m.note}`
         say(`» batch: ${line}`)

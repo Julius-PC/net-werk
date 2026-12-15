@@ -56,6 +56,9 @@ function queuedRepo(ids, { clash = null } = {}) {
     r.sh('git', ['add', '-A'], wt)
     r.sh('git', ['commit', '-qm', `build(${id}): it`], wt)
   }
+  // As the runner leaves them: queued, each with the commit that passed its checks.
+  for (const id of ids) r.node(['harness/bin/graph.mjs', 'set', id, 'queued', '--checked', r.sh('git', ['rev-parse', `wf/${id}`]).trim()])
+  r.sh('git', ['commit', '-qam', 'queued'])
   return r
 }
 
@@ -76,9 +79,6 @@ test('a passing batch lands on main by fast-forward with one full run, and the m
 test('a batch merges the commit that passed the checks, not what the branch points at by now', async () => {
   const r = queuedRepo(['a'])
   const wt = join(r.root, 'harness', '.worktrees', 'a')
-  const checked = r.sh('git', ['rev-parse', 'HEAD'], wt).trim()
-  r.node(['harness/bin/graph.mjs', 'set', 'a', 'queued', '--checked', checked])
-  r.sh('git', ['commit', '-qam', 'queued'])
   write(join(wt, 'src', 'late.txt'), 'committed after the checks\n')
   r.sh('git', ['add', '-A'], wt)
   r.sh('git', ['commit', '-qm', 'sneaked in'], wt)
@@ -87,6 +87,34 @@ test('a batch merges the commit that passed the checks, not what the branch poin
   assert.ok(existsSync(join(r.root, 'src', 'a.txt')))
   assert.ok(!existsSync(join(r.root, 'src', 'late.txt')), 'the later commit did not reach main')
   assert.match(r.sh('git', ['branch']), /wf\/a/, 'and its branch is kept, not deleted with the work on it')
+})
+
+test('a queued task with no checked commit is sent back, not merged as its branch stands', async () => {
+  const r = queuedRepo(['a', 'b'])
+  const file = join(r.root, 'harness', 'graph', 'a.md')
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^checked:.*\n/m, ''))
+  r.sh('git', ['commit', '-qam', 'lost'])
+  const res = await runBatch(['a', 'b'], { root: r.root, base: 'main', suite: async () => ({ ok: true, stdout: '', stderr: '' }) })
+  assert.deepEqual(res.merged, ['b'])
+  assert.match(res.sentBack[0].failing[0], /a is queued with no commit marked as checked/)
+})
+
+test('approving a branch that changed an existing test after its checks is refused; without that it merges', () => {
+  const r = kitRepo({ 'harness/graph/a.md': task('a', { status: 'approve' }), 'test/old.test.mjs': "import { test } from 'node:test'\ntest('old', () => {})\n" })
+  const wt = r.worktree('a')
+  write(join(wt, 'src', 'a.txt'), 'a\n')
+  r.sh('git', ['add', '-A'], wt)
+  r.sh('git', ['commit', '-qm', 'build(a): it'], wt)
+  writeFileSync(join(wt, 'test', 'old.test.mjs'), "import { test } from 'node:test'\ntest.skip('old', () => {})\n")
+  r.sh('git', ['commit', '-qam', 'weaken'], wt)
+  const no = r.node(['harness/bin/approve.mjs', 'a'])
+  assert.notEqual(no.status, 0)
+  assert.match(no.stderr, /existing tests changed or removed[\s\S]*test\/old\.test\.mjs/)
+  assert.equal(r.status('a'), 'approve')
+  r.sh('git', ['reset', '-q', '--hard', 'HEAD~1'], wt)
+  const yes = r.node(['harness/bin/approve.mjs', 'a'])
+  assert.equal(yes.status, 0, yes.stdout + yes.stderr)
+  assert.equal(r.status('a'), 'done')
 })
 
 test('the task that breaks the batch goes back to todo with the failing test named; the rest land', async () => {

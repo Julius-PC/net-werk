@@ -17,7 +17,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fields, git } from './proc.mjs'
-import { HARNESS_OWN, LOCKFILES } from './settings.mjs'
+import { HARNESS_OWN, LOCKFILES, TOOL_SETUP } from './settings.mjs'
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.nuxt', '.svelte-kit', 'dist', 'build', 'coverage', '.turbo', '.cache'])
 const SKIP_PATHS = new Set(['harness/runs', 'harness/.worktrees', 'harness/.packages', '.claude/worktrees'])
@@ -25,9 +25,9 @@ const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/
 const EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json']
 /** A change to any of these runs the full suite. */
 const FULL_TRIGGERS = [
-  /(^|\/)package\.json$/, LOCKFILES, /(^|\/)[tj]sconfig[\w.-]*\.json$/,
+  /(^|\/)package\.json$/, LOCKFILES, TOOL_SETUP,
   /(^|\/)\.(nvmrc|node-version|npmrc)$/, /^harness\/bin\//, /^harness\/workflow\.json$/,
-  /(^|\/)(vitest|jest|playwright|babel|vite|next|svelte|astro)\.config\./,
+  /(^|\/)(next|svelte|astro)\.config\./,
 ]
 
 const toRel = (root, abs) => relative(root, abs).split(sep).join('/')

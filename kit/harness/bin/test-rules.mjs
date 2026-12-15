@@ -32,17 +32,18 @@ export function baseOf(root) {
 }
 
 /**
- * The existing tests this checkout changed or removed against where it left `base`, committed or
- * not, less the task's `may_edit_tests` on `base`. { ok, detail, edited }.
+ * The existing tests changed or removed since the work left `base`, less the task's
+ * `may_edit_tests` on `base`: in the checkout `root`, committed or not, or in `commit` when given.
+ * { ok, detail, edited }.
  */
-export function editedTests(root, { base, task, tests }) {
-  const from = tryGit(root, ['merge-base', 'HEAD', base])
+export function editedTests(root, { base, task, tests, commit = null }) {
+  const from = tryGit(root, ['merge-base', commit ?? 'HEAD', base])
   if (!from) return { ok: false, detail: `cannot find where this branch left ${base}`, edited: [] }
   const guarded = (p) => tests.pattern.test(p) || tests.protect.test(p)
   const touched = new Set()
   // Without rename detection a moved test is a deleted one, which is what matters here.
   // Both the files on disk and the commit: the commit is what merges, whatever is on disk.
-  for (const to of [[], ['HEAD']]) {
+  for (const to of commit ? [[commit]] : [[], ['HEAD']]) {
     const changes = fields(git(root, ['diff', '--name-status', '--no-renames', '-z', from, ...to]))
     for (let i = 0; i + 1 < changes.length; i += 2) if (changes[i] !== 'A') touched.add(changes[i + 1])
   }

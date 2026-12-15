@@ -605,6 +605,7 @@ async function main() {
     .finally(() => active.delete(BATCH))
 
   let reason = null
+  const crashed = new Set() // tasks the runner itself failed on in this run
   for (;;) {
     if (!stopNew && started >= settings.max_tasks_per_run) stopNew = 'limit'
     if (!stopNew && cost >= (settings.max_cost_usd_per_run ?? Infinity)) stopNew = 'spend'
@@ -623,11 +624,14 @@ async function main() {
       active.set(id, runTask(id, `w${slot}`)
         .catch(async (err) => {
           // A crash in the runner itself: the task goes back to the queue with the error in its
-          // notes, so it is not left in doing with nobody working on it.
+          // notes, so it is not left in doing with nobody working on it. A second time it is
+          // blocked: the same task would be picked again at once, and fail again, for ever.
+          const to = crashed.has(id) ? 'blocked' : 'todo'
+          crashed.add(id)
           say(`✗ ${id}: ${err.message}`)
           emit('task-end', { task: id, result: 'failed', reason: clip(err.message, 200) })
           await serial(async () => {
-            await graph('set', id, 'todo', '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
+            await graph('set', id, to, '--notes', `The workflow runner failed on this task: ${clip(err.message, 200)}`)
             await run('git', ['commit', '-qm', `workflow(${id}): runner error`, '--', join('harness', 'graph', `${id}.md`)])
           }).catch(() => {})
           return 'failed'

@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { runBatch } from './batch-merge.mjs'
 import { prepareWorktree } from './packages.mjs'
-import { projectSettings } from './settings.mjs'
+import { projectSettings, testsOf } from './settings.mjs'
+import { editedTests } from './test-rules.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 process.chdir(ROOT)
@@ -62,6 +63,9 @@ if (flag === '--send-back') {
   const tip = execFileSync('git', ['rev-parse', branch], { encoding: 'utf8' }).trim()
   const checked = file.match(/^checked:\s*(\S+)/m)?.[1]
   if (checked && checked !== tip) console.log(`» ${branch} has changed since its checks passed (${checked.slice(0, 7)}, now ${tip.slice(0, 7)})`)
+  // The full run below does not know what the tests were before: that rule is checked here.
+  const edits = editedTests(ROOT, { base, task: id, tests: testsOf(settings), commit: tip })
+  if (!edits.ok) fail(`${id} was not merged: ${edits.detail}`)
   const res = await runBatch([id], {
     root: ROOT, base, commits: { [id]: tip }, minutes: settings.checks_timeout_minutes, say: (l) => console.log(l),
     prepare: (wt) => prepareWorktree(id, wt, { main: ROOT, settings, own: true, say: (l) => console.log(l) }),

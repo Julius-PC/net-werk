@@ -361,6 +361,18 @@ test('a task file not committed yet is committed before its builder starts, so i
   assert.match(r.sh('git', ['log', '--format=%s']), /graph\(one\): add the task/)
 })
 
+test('a task the runner itself fails on twice in a run is blocked, not picked up again for ever', () => {
+  const r = kitRepo({ 'harness/graph/one.md': task('one') }, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
+  // Its branch has no harness/ folder, so its notes have nowhere to go.
+  const wt = r.worktree('one')
+  r.sh('git', ['rm', '-rq', 'harness'], wt)
+  r.sh('git', ['commit', '-qm', 'no harness'], wt)
+  const run = r.node(['harness/bin/workflow.mjs', 'all'], { timeout: 30000 })
+  assert.equal(run.status, 0, `it ended by itself: ${run.stdout.slice(-600)}${run.stderr}`)
+  assert.equal(r.status('one'), 'blocked')
+  assert.equal(events(r.root).filter((e) => e.event === 'task-start').length, 2)
+})
+
 test('two approvals of one task at once: the second is refused while the first runs', async () => {
   const r = kitRepo({ 'harness/graph/a.md': task('a', { status: 'approve' }) })
   // approve.mjs stands in as one that takes a moment.
