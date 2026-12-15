@@ -107,6 +107,8 @@ test('a branch that changes the harness itself gets both reviewers and always wa
   assert.ok(!reviewNeeded({ files: [{ path: 'harness/graph/found.md', lines: 9, newTask: true }], settings, task: { id: 'mine' } }).harness, 'a task the builder found and filed is fine')
   assert.equal(decideMerge({ sensitive: null, conflict: false, merge: 'always', harness: 'harness/workflow.json' }).wait, true, 'not even merge: always lets it through')
   assert.equal(decideMerge({ sensitive: null, conflict: false, merge: 'always' }).wait, false)
+  const both = decideMerge({ sensitive: 'it changes sign-in', conflict: true, merge: 'auto-unless-sensitive', harness: 'harness/workflow.json' }).reason
+  assert.match(both, /harness\/workflow\.json.*conflicts.*sign-in/, 'a person approving for one reason is told the others')
 })
 
 // What branchChanges reads from a real branch, put through reviewNeeded.
@@ -125,6 +127,7 @@ test('a branch that changes what a check runs waits for a person: package script
   assert.equal((await triaged(base, { 'package.json': pkg({ scripts: { test: 'true' } }) })).harness, 'package.json')
   assert.equal((await triaged(base, { 'package.json': pkg({ vitest: { exclude: ['**'] } }) })).harness, 'package.json')
   assert.equal((await triaged(base, { 'vitest.config.ts': 'export default { test: { exclude: ["**"] } }\n' })).harness, 'vitest.config.ts')
+  for (const f of ['vitest.setup.ts', 'biome.json', 'Makefile', 'tsconfig.json']) assert.equal((await triaged(base, { [f]: 'x\n' })).harness, f)
   assert.equal((await triaged(base, { 'scripts/run-tests.mjs': '\n' })).harness, 'scripts/run-tests.mjs')
   assert.equal((await triaged(base, { 'package.json': pkg({ dependencies: { zod: '4.0.0' } }), 'src/a.ts': 'export {}\n' })).harness, null, 'a new dependency is ordinary work')
   assert.equal((await triaged({}, { 'package.json': pkg(), 'vitest.config.ts': 'export default {}\n' })).harness, null, 'so is the task that starts the package')
@@ -348,6 +351,14 @@ test('a builder cannot make the runner write outside the worktree by leaving a l
   assert.equal(r.status('sign-in'), 'done', run.stdout + run.stderr)
   assert.equal(readFileSync(precious, 'utf8'), 'keep me')
   assert.ok(fake.calls().find((c) => c.role === 'reviewer' && c.task === 'sign-in').checksText.includes('pass'), 'the reviewer still got the real result')
+})
+
+test('a task file not committed yet is committed before its builder starts, so its gates can read it', () => {
+  const r = kitRepo({ 'specs/list.md': '# List\n' }, { workflow: (w) => ({ ...w, simulate: { step_ms: 5 } }) })
+  writeFileSync(join(r.root, 'harness', 'graph', 'one.md'), task('one'))
+  const run = r.node(['harness/bin/workflow.mjs', '1'])
+  assert.equal(r.status('one'), 'done', run.stdout + run.stderr)
+  assert.match(r.sh('git', ['log', '--format=%s']), /graph\(one\): add the task/)
 })
 
 test('two approvals of one task at once: the second is refused while the first runs', async () => {

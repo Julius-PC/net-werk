@@ -86,6 +86,7 @@ test('a batch merges the commit that passed the checks, not what the branch poin
   assert.deepEqual(res.merged, ['a'])
   assert.ok(existsSync(join(r.root, 'src', 'a.txt')))
   assert.ok(!existsSync(join(r.root, 'src', 'late.txt')), 'the later commit did not reach main')
+  assert.match(r.sh('git', ['branch']), /wf\/a/, 'and its branch is kept, not deleted with the work on it')
 })
 
 test('the task that breaks the batch goes back to todo with the failing test named; the rest land', async () => {
@@ -111,6 +112,7 @@ test('a task that does not merge with the others is sent back naming the clashin
 test('the default batch suite is verify.mjs --full --time-limits, and only it runs the [time-limit] tests', async () => {
   const log = 'runs.log'
   const r = queuedRepo(['a'])
+  write(join(r.root, 'harness', 'graph', 'later.md'), task('later'))
   const wf = JSON.parse(readFileSync(join(r.root, 'harness', 'workflow.json'), 'utf8'))
   wf.settings.tests = { run: 'node count.mjs some', full: 'node count.mjs full' }
   writeFileSync(join(r.root, 'harness', 'workflow.json'), JSON.stringify(wf))

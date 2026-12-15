@@ -157,16 +157,17 @@ export function parseVerdict(text) {
   return null
 }
 
-// Merge on its own, or wait for a person? A conflict always waits; a sensitive task waits
-// unless the project chose to merge everything.
+// Merge on its own, or wait for a person? A conflict and a change to what checks the work always
+// wait, whatever the project chose; a sensitive task waits unless the project chose to merge
+// everything. Every reason is given, so a person approving for one knows of the others.
 export function decideMerge({ sensitive, conflict, merge, harness = null }) {
-  if (conflict) return { wait: true, reason: 'The branch conflicts with the base branch. Resolve it by hand, or send it back.' }
-  // Whatever the project chose: a change to the checks themselves is a person's to accept.
-  if (harness) return { wait: true, reason: `It changes what checks the work (gates, settings, agents, specs or test setup): ${harness}` }
-  if (merge === 'always') return { wait: false }
-  if (merge === 'never') return { wait: true, reason: 'This project approves every task by hand.' }
-  if (sensitive) return { wait: true, reason: `The security reviewer marked it sensitive: ${sensitive}` }
-  return { wait: false }
+  const reasons = [
+    harness && `It changes what checks the work (gates, settings, agents, specs or test setup): ${harness}`,
+    conflict && 'The branch conflicts with the base branch. Resolve it by hand, or send it back.',
+    sensitive && merge !== 'always' && `The security reviewer marked it sensitive: ${sensitive}`,
+  ].filter(Boolean)
+  if (!reasons.length && merge === 'never') reasons.push('This project approves every task by hand.')
+  return reasons.length ? { wait: true, reason: reasons.join(' Also: ') } : { wait: false }
 }
 
 export const isUsageLimit = (text) => /usage limit|limit (has been )?reached|rate.?limit|out of (extra )?usage|credit balance/i.test(String(text ?? ''))
@@ -392,6 +393,13 @@ async function main() {
     const phase = task.phase ?? null
     let attempt = 1
     await serial(async () => {
+      // A task file not committed yet is committed first: its branch starts from the base, and the
+      // gates read the task's verify: and may_edit_tests there.
+      const path = join('harness', 'graph', `${id}.md`)
+      if (!(await run('git', ['cat-file', '-e', `${base}:harness/graph/${id}.md`])).ok) {
+        await run('git', ['add', path])
+        await run('git', ['commit', '-qm', `graph(${id}): add the task`, '--', path])
+      }
       await openWorktree(wt, branch)
       await graph('set', id, 'doing', '--claim', slot, '--branch', branch, '--attempts', String(attempt))
     })

@@ -86,7 +86,9 @@ const kitGates = {
   },
   'task-verify': () => {
     if (!task) return record('task-verify', true, 'skipped — not a task worktree')
-    const cmd = taskOnBase(ROOT, base, task).verify // as planned, not as the branch has it
+    const planned = taskOnBase(ROOT, base, task) // not as the branch has it
+    if (!planned.id) return record('task-verify', false, `harness/graph/${task}.md is not committed on ${base}, so its verify: command is not known: commit it there`)
+    const cmd = planned.verify
     if (!cmd) return record('task-verify', true, `skipped — ${task} has no verify: command`)
     command('task-verify', cmd)
   },

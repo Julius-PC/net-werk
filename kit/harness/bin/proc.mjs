@@ -5,14 +5,16 @@ import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
+const MAX_OUTPUT = 256 * 1024 * 1024 // a list of every file in a large repo is megabytes
+
 /** A command, without a shell: { ok, code, stdout, stderr }. Never throws. */
 export const run = (cmd, args, opts = {}) => new Promise((res) => {
-  execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, ...opts }, (err, stdout, stderr) =>
+  execFile(cmd, args, { maxBuffer: MAX_OUTPUT, ...opts }, (err, stdout, stderr) =>
     res({ ok: !err, code: err ? err.code ?? 1 : 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }))
 })
 
 /** git in `root`, its output trimmed; throws if git fails. */
-export const git = (root, args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+export const git = (root, args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
 
 /** git in `root`, or null if it fails. */
 export const tryGit = (root, args) => { try { return git(root, args) } catch { return null } }

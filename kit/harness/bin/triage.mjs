@@ -79,7 +79,7 @@ export async function branchChanges({ cwd, base, commit, main, settings }) {
     const [before, after] = [parsed(at(from, path)), parsed(at(commit, path))]
     return !before || !after || checkParts(before) !== checkParts(after)
   }
-  const startsPackage = (path) => isNew.has(posix.join(posix.dirname(path), 'package.json'))
+  const startsPackage = (path) => ['package.json', 'pyproject.toml'].some((f) => isNew.has(posix.join(posix.dirname(path), f)))
   const files = fields(await diff('-z', '--numstat')).map((l) => {
     const [a, d, ...name] = l.split('\t')
     const path = name.join('\t')

@@ -139,6 +139,28 @@ test('a task\'s verify: command is the planned one, whatever its branch says', (
   assert.equal(g.status, 1, g.stdout)
 })
 
+test('an expected result beside the source is guarded like a test: updating a snapshot is refused, adding one is not', () => {
+  const r = kitRepo({ 'harness/graph/alpha.md': task('alpha'), 'src/__snapshots__/v.test.ts.snap': 'exports[`v`] = `1`\n', 'src/list.snap': 'one\n' })
+  const wt = r.worktree('alpha')
+  write(join(wt, 'src', '__snapshots__', 'new.test.ts.snap'), 'exports[`n`] = `1`\n')
+  assert.equal(gate(r, wt).status, 0)
+  for (const p of ['src/__snapshots__/v.test.ts.snap', 'src/list.snap']) {
+    const was = readFileSync(join(wt, p), 'utf8')
+    writeFileSync(join(wt, p), 'whatever the broken code gives\n')
+    const g = gate(r, wt)
+    assert.equal(g.status, 1, p)
+    assert.ok(g.stderr.includes(p))
+    writeFileSync(join(wt, p), was)
+  }
+})
+
+test('a task whose file is not on the base fails its verify gate instead of skipping it', () => {
+  const r = kitRepo()
+  const g = r.node(['harness/bin/verify.mjs', 'task-verify'], { cwd: r.worktree('ghost') })
+  assert.equal(g.status, 1)
+  assert.match(g.stderr, /ghost\.md is not committed on main/)
+})
+
 test('an existing test whose name git would quote is guarded like any other', () => {
   const r = repo()
   write(join(r.root, 'test', 'café "menu".test.mjs'), "import { test } from 'node:test'\ntest('menu', () => {})\n")
