@@ -112,6 +112,7 @@ test('approving a branch that changed an existing test after its checks is refus
   assert.match(no.stderr, /existing tests changed or removed[\s\S]*test\/old\.test\.mjs/)
   assert.equal(r.status('a'), 'approve')
   r.sh('git', ['reset', '-q', '--hard', 'HEAD~1'], wt)
+  assert.match(r.node(['harness/bin/approve.mjs', 'a']).stderr, /approve it again/, 'no checked commit was recorded, so it asks')
   const yes = r.node(['harness/bin/approve.mjs', 'a'])
   assert.equal(yes.status, 0, yes.stdout + yes.stderr)
   assert.equal(r.status('a'), 'done')
@@ -136,7 +137,7 @@ function waitingRepo(files = {}) {
   return { ...r, wt, commit, checked, text, approve: () => r.node(['harness/bin/approve.mjs', 'a']), head: () => r.sh('git', ['rev-parse', 'main']).trim() }
 }
 
-test('commits made after the checks that change what checks the work do not merge on an approval: a person is asked again', () => {
+test('a branch that changed after its checks never merges on that approval: it is checked again, and the person asked again with what changed', () => {
   const r = waitingRepo()
   const verify = readFileSync(join(r.wt, 'harness', 'bin', 'verify.mjs'), 'utf8')
   const tip = r.commit({ 'harness/bin/verify.mjs': "console.log('✓ all good')\n" }, 'empty the gates')
@@ -145,7 +146,7 @@ test('commits made after the checks that change what checks the work do not merg
   assert.match(no.stderr, /harness\/bin\/verify\.mjs[\s\S]*approve it again/i)
   assert.equal(readFileSync(join(r.root, 'harness', 'bin', 'verify.mjs'), 'utf8'), verify, 'main still has its gates')
   assert.equal(r.status('a'), 'approve')
-  assert.match(r.text(), /^sensitive: .*after its checks.*harness\/bin\/verify\.mjs/m, 'the task says why it waits now')
+  assert.match(r.text(), /^sensitive: .*changed after its checks.*harness\/bin\/verify\.mjs.*Before that: it conflicts/m, 'the task says why it waits now')
   assert.ok(r.text().includes(`checked: ${tip}`), 'the commit the person is asked about')
   assert.equal(r.sh('git', ['status', '--porcelain']).trim(), '', 'committed')
   const yes = r.approve()
@@ -153,42 +154,62 @@ test('commits made after the checks that change what checks the work do not merg
   assert.equal(r.status('a'), 'done', 'asked and answered: it merges')
 })
 
-test('commits made after the checks go through the checks before an approval merges them', () => {
+test('a late change that fails the checks is refused, and even a small one that passes is asked about', () => {
   const r = waitingRepo()
   r.commit({ 'test/two.test.mjs': "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('two is two', () => assert.equal(1, 2))\n" }, 'a late failing test')
   const before = r.head()
   const no = r.approve()
   assert.notEqual(no.status, 0)
-  assert.match(no.stderr, /since its checks[\s\S]*two is two/)
-  assert.equal(r.head(), before, 'nothing merged')
+  assert.match(no.stderr, /does not pass[\s\S]*two is two/)
+  assert.equal(r.head(), before, 'nothing merged or recorded')
   assert.equal(r.status('a'), 'approve')
-  // Put right, and small: it passes the checks again and this approval merges it.
   r.commit({ 'test/two.test.mjs': "import { test } from 'node:test'\ntest('two is two', () => {})\n" }, 'put right')
-  const yes = r.approve()
-  assert.equal(yes.status, 0, yes.stdout + yes.stderr)
-  assert.match(yes.stdout, /passed its checks again/)
+  assert.match(r.approve().stderr, /test\/two\.test\.mjs[\s\S]*approve it again/)
+  r.commit({ 'src/a.txt': 'once more\n' }, 'and again')
+  assert.match(r.approve().stderr, /changed since: src\/a\.txt;/, 'a file it had changed before is named too')
+  assert.equal(r.text().match(/changed after its checks/g).length, 1, 'the reason is renewed, not piled up')
+  assert.equal(r.approve().status, 0)
   assert.ok(existsSync(join(r.root, 'test', 'two.test.mjs')))
 })
 
-test('late commits that touch sign-in or add a password are asked about too; a late merge of main is not', () => {
-  for (const change of [{ 'src/auth/link.mjs': 'export {}\n' }, { 'src/b.mjs': 'export const password = 1\n' }]) {
-    const r = waitingRepo()
-    r.commit(change, 'late')
-    assert.notEqual(r.approve().status, 0, Object.keys(change)[0])
-    assert.equal(r.status('a'), 'approve')
-  }
-  // A person settles a conflict by merging main, which changed the specs meanwhile.
-  const r = waitingRepo({ 'shared.txt': 'one\n' })
-  write(join(r.root, 'specs', 'list.md'), '# List\n')
-  write(join(r.root, 'src', 'auth.mjs'), 'export const password = 1\n')
-  r.sh('git', ['add', '-A'])
-  r.sh('git', ['commit', '-qm', 'spec: list'])
-  r.sh('git', ['merge', '-q', '--no-edit', 'main'], r.wt)
-  const yes = r.approve()
-  assert.equal(yes.status, 0, yes.stdout + yes.stderr)
+test('a late merge that keeps the branch\'s old copy of what main changed is asked about, naming it', () => {
+  const r = waitingRepo({ 'specs/list.md': '# List\n' })
+  write(join(r.root, 'specs', 'list.md'), '# List\n\nNewest first.\n')
+  r.sh('git', ['commit', '-qam', 'spec: newest first'])
+  r.sh('git', ['merge', '-q', '--no-edit', '-s', 'ours', 'main'], r.wt)
+  const no = r.approve()
+  assert.notEqual(no.status, 0, no.stdout)
+  assert.match(no.stderr, /specs\/list\.md/)
+  assert.match(readFileSync(join(r.root, 'specs', 'list.md'), 'utf8'), /Newest first/)
 })
 
-test('an approval checks a branch with no checked commit, or with unsaved work in its worktree', () => {
+test('late removal of the approved work is named; a branch with nothing left is refused and kept', () => {
+  const r = waitingRepo()
+  r.sh('git', ['rm', '-q', 'src/a.txt'], r.wt)
+  r.commit({ 'src/b.txt': 'b\n' }, 'swap')
+  assert.match(r.approve().stderr, /no longer changes src\/a\.txt/)
+  r.sh('git', ['reset', '-q', '--hard', 'main~1'], r.wt)
+  for (let i = 0; i < 2; i++) assert.match(r.approve().stderr, /nothing to merge/)
+  assert.equal(r.status('a'), 'approve')
+  assert.match(r.sh('git', ['branch']), /wf\/a/)
+})
+
+test('an approval stops when the main checkout is on no branch, or the task was decided while its checks ran', () => {
+  const r = waitingRepo()
+  r.commit({ 'src/b.txt': 'b\n' }, 'late')
+  r.sh('git', ['checkout', '-q', '--detach'])
+  assert.match(r.approve().stderr, /not on a branch/)
+  r.sh('git', ['checkout', '-q', 'main'])
+  // Sent back from somewhere else while the gates run: the first gate run does it here.
+  const gates = join(r.wt, 'test', 'three.test.mjs')
+  writeFileSync(gates, `import { test } from 'node:test'\nimport { execFileSync } from 'node:child_process'\nconst env = { ...process.env }\ndelete env.NODE_TEST_CONTEXT\ntest('three', () => { execFileSync('node', ['harness/bin/approve.mjs', 'a', '--send-back', 'no'], { cwd: ${JSON.stringify(r.root)}, env }) })\n`)
+  r.sh('git', ['add', '-A'], r.wt)
+  r.sh('git', ['commit', '-qm', 'late test'], r.wt)
+  assert.match(r.approve().stderr, /decided while/)
+  assert.equal(r.status('a'), 'todo', 'the other decision stands')
+})
+
+test('an approval checks a branch with no checked commit, and refuses unsaved work in its worktree', () => {
   const r = waitingRepo()
   const file = join(r.root, 'harness', 'graph', 'a.md')
   writeFileSync(file, r.text().replace(/^checked:.*\n/m, ''))
@@ -198,10 +219,9 @@ test('an approval checks a branch with no checked commit, or with unsaved work i
   assert.notEqual(no.status, 0)
   assert.match(no.stderr, /not committed: extra\.txt/)
   rmSync(r.wt, { recursive: true, force: true }) // deleted by hand: it is made again from the branch
-  r.sh('git', ['worktree', 'prune'])
+  assert.match(r.approve().stderr, /approve it again/)
   const yes = r.approve()
   assert.equal(yes.status, 0, yes.stdout + yes.stderr)
-  assert.match(yes.stdout, /passed its checks again/)
 })
 
 test('the task that breaks the batch goes back to todo with the failing test named; the rest land', async () => {

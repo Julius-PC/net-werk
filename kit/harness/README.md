@@ -29,7 +29,7 @@ node harness/bin/verify.mjs           # the gates
 | `bin/features.mjs`, `bin/proc.mjs`, `bin/lock.mjs`, `bin/simulate.mjs` | feature notes, written once per feature; shared helpers; a lock between processes; the demo's agents |
 | `bin/packages.mjs`, `bin/settings.mjs` | one shared `node_modules` per lockfile, linked into every task worktree (`node harness/bin/packages.mjs` relinks after a lockfile change); the settings and their defaults |
 | `bin/converge.mjs`, `converge.json` | converge: once every task for a spec (a file, or one `file#section`) is done, a read-only `spec-reviewer` agent checks the code against the whole spec in a throwaway checkout; each gap (at most 8 a round) becomes a new task; in a section with a **Settled** block only its settled lines count, and they are marked `built: <commit>` once it converges; and the feature is checked again once those are done, up to `converge.max_rounds`. The workflow runs it whenever nothing is left to build; `node harness/bin/workflow.mjs converge --spec specs/x.md` runs it by hand |
-| `bin/approve.mjs` | merge a task waiting in `approve`, or send it back with a note; a branch that changed since its checks is checked again first, and waits for a second approval if the change affects the checks, or is sensitive or big |
+| `bin/approve.mjs` | merge a task waiting in `approve`, or send it back with a note; a branch that changed since its checks is checked again, and waits for a second approval with what changed |
 | `runs/` | each workflow run's events, agent logs and checks notes (gitignored) |
 | `features/<feature>/` | each feature's `research.md` and `design.md`, written once and committed |
 

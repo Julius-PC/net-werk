@@ -141,8 +141,7 @@ built to be fast on a laptop:
   `CLAUDE.md`, the test, type or lint setup, `package.json` scripts, the pytest and
   linter sections of `pyproject.toml`, a script the gates call, or an existing task file), even with
   `merge: always`. `settings.machinery` adds a project's own paths. Approving a branch that changed
-  since its checks runs them again, and asks a second time if the change affects the checks, or is
-  sensitive or big.
+  since its checks (after a conflict settled by hand, say) runs them again and asks a second time.
   Give such changes their own small task, so the rest of the graph does not wait on them.
 - **Settings** in `workflow.json`: `max_parallel` (3) and `max_load_per_core` (2) hold new tasks
   while the machine is busy; `batch.size` and `batch.every_minutes`; `tests.run` / `tests.full`;
