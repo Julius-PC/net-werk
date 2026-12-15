@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { HARNESS_OWN, LOCKFILES, MACHINERY, MAKEFILE, PYTHON_SETUP, TOOL_SETUP } from './settings.mjs'
-import { fields, run, tryGit } from './proc.mjs'
+import { fields, git, run, tryGit } from './proc.mjs'
 
 /**
  * Does a checked task get its own reviewer, and the security reviewer? `files` are the branch's
@@ -61,6 +61,8 @@ function filesTheChecksName(main, settings) {
 
 /** The parts of a package.json that decide what a check runs. */
 const checkParts = (pkg) => JSON.stringify(['scripts', 'jest', 'vitest', 'eslintConfig', 'babel', 'mocha', 'ava', 'c8', 'nyc'].map((k) => pkg[k] ?? null))
+
+const addedLines = (diff) => diff.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n')
 
 // The sections of a pyproject.toml with no say in what a check runs: the package and its dependencies.
 const TOML_PLAIN = /^(project(?!\.entry-points\.pytest)|build-system|dependency-groups|tool\.(poetry(?!\.plugins\.pytest)|uv|setuptools|pdm\.dev-dependencies|hatch\.(build|version|metadata)))(\.|$)/
@@ -126,6 +128,20 @@ export async function branchChanges({ cwd, base, commit, main, settings }) {
       newTask: isNew.has(path) && /^harness\/graph\/[^/]+\.md$/.test(path) && !/^['"]?may_edit_tests/m.test(at(commit, path) ?? 'may_edit_tests'),
     }
   })
-  const added = (await diff('-U0')).split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n')
+  return { files, added: addedLines(await diff('-U0')) }
+}
+
+/**
+ * Of the branch's changes at `commit` against `base`, those made since the commit `checked` (all of
+ * them when it is null or gone), for reviewNeeded. What came in with a merge of `base` is not the
+ * branch's change, so it does not count.
+ */
+export async function lateChanges({ cwd, base, checked, commit, main, settings }) {
+  const all = await branchChanges({ cwd, base, commit, main, settings })
+  if (!checked || tryGit(cwd, ['cat-file', '-e', `${checked}^{commit}`]) === null) return all
+  const diff = (...args) => git(cwd, ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', ...args])
+  const since = new Set(fields(diff('-z', '--name-only', checked, commit)))
+  const files = all.files.filter((f) => since.has(f.path))
+  const added = files.length ? addedLines(diff('-U0', checked, commit, '--', ...files.map((f) => `:(literal)${f.path}`))) : ''
   return { files, added }
 }
