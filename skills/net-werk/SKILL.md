@@ -135,6 +135,10 @@ built to be fast on a laptop:
 - **Gates that come with it:** `test-edits` refuses changes to existing tests (unless the task's
   `may_edit_tests` lists them on main) and `time-limit-tags` fails a test that times real elapsed
   time without `[time-limit]` in its name.
+- **Waits for a person, always:** a task that changes what checks the work (the harness, `specs/`,
+  `CLAUDE.md`, the test, type or lint setup, `package.json` scripts, a script the gates call, or an
+  existing task file), even with `merge: always`. `settings.machinery` adds a project's own paths.
+  Give such changes their own small task, so the rest of the graph does not wait on them.
 - **Settings** in `workflow.json`: `max_parallel` (3) and `max_load_per_core` (2) hold new tasks
   while the machine is busy; `batch.size` and `batch.every_minutes`; `tests.run` / `tests.full`;
   `packages` (one shared `node_modules` per lockfile; after changing the lockfile in a task, run

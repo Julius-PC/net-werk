@@ -110,6 +110,7 @@ project (it never overwrites existing files):
 | `bin/checks.mjs`, `bin/batch-merge.mjs` | the checks run once per task, with a time limit that stops every process it started; the merge queue, which lands tasks in batches after one full suite run and halves a failing batch to find the task that broke it |
 | `bin/affected-tests.mjs`, `bin/test-rules.mjs` | which tests a task's change can affect (the full suite when unsure); the gates that refuse edits to existing tests and clock tests missing the `[time-limit]` tag |
 | `bin/packages.mjs`, `bin/settings.mjs` | one shared package install for every task worktree with the same lockfile; the workflow's settings and their defaults |
+| `bin/triage.mjs` | reads what a task's branch changed and decides who looks at it before it merges |
 | `bin/features.mjs`, `bin/converge.mjs` | a feature's research and design notes, written once; the check of a finished feature against its spec |
 | `bin/proc.mjs`, `bin/lock.mjs`, `bin/simulate.mjs` | small helpers the scripts share: commands and git, a lock between processes, the demo's agents |
 | `bin/approve.mjs` | merge a task the workflow left waiting for you, or send it back with a note |
@@ -134,7 +135,7 @@ work. The workflow runner (`workflow.mjs`, ▶ in **workflow** mode) runs the st
 | Agents per task | one | one builder, which writes its own tests; a reviewer only for sensitive or big tasks, and a security reviewer only for sensitive ones. The researcher and designer (UI features) run once per feature, and the spec reviewer reviews the rest of the feature at converge |
 | Who checks the work | the same agent, through the gates | the checks, once per task: the gates and the tests the change can affect, with a time limit. A gate refuses edits to existing tests. The reviewer reads that result and cannot run the checks again |
 | A failed check | the agent fixes it | the findings go into the task's notes and a new builder tries again, up to `attempts`, then the task is blocked |
-| When it lands | when the agent commits | queued, then merged in batches after one full suite run (with the `[time-limit]` tests); a task that breaks the batch goes back with the failing test named. A task the security reviewer marks sensitive waits in `approve` for you, and so does any task that changes the harness itself (its gates, settings, prompts or agents) |
+| When it lands | when the agent commits | queued, then merged in batches after one full suite run (with the `[time-limit]` tests); a task that breaks the batch goes back with the failing test named. A task the security reviewer marks sensitive waits in `approve` for you, and so does any task that changes what checks the work: the harness itself, `specs/`, the agents' rules, the test, type and lint setup, `package.json` scripts, or a script the gates call (add your own with `settings.machinery`). What merges is the commit that passed the checks, nothing later |
 
 Three task statuses come with it: `review` (built on its branch, being checked), `approve`
 (passed, waiting for you) and `queued` (passed, waiting for the next merge batch). A feature is
