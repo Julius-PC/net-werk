@@ -14,7 +14,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { runBatch } from './batch-merge.mjs'
-import { prepareWorktree } from './workflow.mjs'
+import { prepareWorktree } from './packages.mjs'
 import { projectSettings } from './settings.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -59,7 +59,7 @@ if (flag === '--send-back') {
   const base = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim()
   const res = await runBatch([id], {
     root: ROOT, base, minutes: settings.checks_timeout_minutes, say: (l) => console.log(l),
-    prepare: (wt) => prepareWorktree(id, wt, { settings, say: (l) => console.log(l) }),
+    prepare: (wt) => prepareWorktree(id, wt, { main: ROOT, settings, own: true, say: (l) => console.log(l) }),
   })
   if (!res.merged.length) fail(`${id} was not merged: ${res.sentBack[0]?.failing.join('; ') ?? 'the base kept moving; approve it again'}`)
   const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()

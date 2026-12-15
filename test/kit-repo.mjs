@@ -28,8 +28,8 @@ export const env = (() => {
 })()
 
 export const write = (p, text) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text) }
-export const task = (id, { status = 'todo', deps = [], phase = 'core', spec = null, extra = '' } = {}) =>
-  `---\nid: ${id}\ntitle: Do the ${id} part\nphase: ${phase}\nstatus: ${status}\nowner: agent\ndepends_on: [${deps.join(', ')}]\n${spec ? `spec: ${spec}\n` : ''}${extra}acceptance:\n  - it works as described\n---\n\nBrief.\n`
+export const task = (id, { status = 'todo', deps = [], phase = 'core', owner = 'agent', spec = null, extra = '' } = {}) =>
+  `---\nid: ${id}\ntitle: Do the ${id} part\nphase: ${phase}\nstatus: ${status}\nowner: ${owner}\ndepends_on: [${deps.join(', ')}]\n${spec ? `spec: ${spec}\n` : ''}${extra}acceptance:\n  - it works as described\n---\n\nBrief.\n`
 
 /** A repo with the kit's harness/ (and .claude/agents), the given files, one commit on main. */
 export function kitRepo(files = {}, { workflow = null } = {}) {
@@ -37,13 +37,16 @@ export function kitRepo(files = {}, { workflow = null } = {}) {
   made.push(root)
   const sh = (cmd, args, cwd = root) => execFileSync(cmd, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   sh('git', ['init', '-q', '-b', 'main'])
+  // The repo's own identity too, for the runner and the scripts the tests start with the machine's env.
+  sh('git', ['config', 'user.name', 'Test'])
+  sh('git', ['config', 'user.email', 'test@net-werk.invalid'])
   cpSync(join(KIT, 'harness'), join(root, 'harness'), { recursive: true })
   cpSync(join(KIT, 'claude', 'agents'), join(root, '.claude', 'agents'), { recursive: true })
   mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
-  if (workflow) {
-    const w = JSON.parse(readFileSync(join(root, 'harness', 'workflow.json'), 'utf8'))
-    writeFileSync(join(root, 'harness', 'workflow.json'), JSON.stringify(workflow(w), null, 2))
-  }
+  // A busy machine must not hold a test's tasks back: the load gate has its own unit test.
+  const w = JSON.parse(readFileSync(join(root, 'harness', 'workflow.json'), 'utf8'))
+  w.settings.max_load_per_core = 1000
+  writeFileSync(join(root, 'harness', 'workflow.json'), JSON.stringify(workflow ? workflow(w) : w, null, 2))
   write(join(root, '.gitignore'), 'harness/.loop.log\nharness/runs/\nharness/.worktrees/\nharness/.packages/\n')
   for (const [p, text] of Object.entries(files)) write(join(root, p), text)
   sh('git', ['add', '-A'])

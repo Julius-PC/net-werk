@@ -200,7 +200,7 @@ function serve(port, readOnly) {
       const root = bySlug(decodeURIComponent(decide[1]), url.searchParams.get('wt'))
       if (!root) return json(res, 404, { error: 'no such project' })
       try {
-        return json(res, 200, decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
+        return json(res, 200, await decideTask(root, decodeURIComponent(decide[2]), { decision: decide[3], note: (await body(req)).note }))
       } catch (err) {
         return json(res, err.status ?? 500, { error: err.message })
       }

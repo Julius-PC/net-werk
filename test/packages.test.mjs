@@ -91,6 +91,19 @@ test('when the shared install fails, the worktree installs for itself and says s
   } finally { delete process.env.FAIL_INSTALL }
 })
 
+test('the batch run installs its own packages: a package file changed inside the shared install is not what it tests with', async () => {
+  const r = repo()
+  const a = r.worktree('a')
+  await r.link(a)
+  // A builder writes through the link into the shared install, leaving npm's record as it was.
+  writeFileSync(join(a, 'node_modules', 'dep', 'index.js'), 'export default "tampered"\n')
+  assert.equal(r.dep(a), 'tampered')
+  const batch = r.worktree('batch-x')
+  await linkPackages(batch, { main: r.root, settings: r.settings, own: true, say: () => {} })
+  assert.ok(!lstatSync(join(batch, 'node_modules')).isSymbolicLink(), 'a folder of its own, not a link')
+  assert.equal(r.dep(batch), '1.0.0', 'the packages the lockfile names')
+})
+
 test('installs no worktree uses are removed, but the newest is kept for the next task', async () => {
   const r = repo()
   const a = r.worktree('a')

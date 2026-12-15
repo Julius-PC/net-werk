@@ -48,16 +48,21 @@ const results = []
 const record = (name, ok, detail) => results.push({ name, ok, detail: String(detail ?? '') })
 
 // A test run started from inside another (a test that runs verify.mjs) would report to that
-// runner and exit 0 whatever failed, so every command gets a runner of its own.
-function sh(cmd, env = {}) {
+// runner and exit 0 whatever failed, so every command gets a runner of its own. `files` reach the
+// command as arguments ("$@"), never as text in it, so no file name is read by the shell.
+function sh(cmd, env = {}, files = []) {
   const e = { ...process.env, ...env }
   delete e.NODE_TEST_CONTEXT
-  const r = spawnSync(cmd, { cwd: ROOT, shell: true, encoding: 'utf8', maxBuffer: Infinity, stdio: ['ignore', 'pipe', 'pipe'], env: e })
+  const r = spawnSync('sh', ['-c', files.length ? `${cmd} "$@"` : cmd, 'sh', ...files], { cwd: ROOT, encoding: 'utf8', maxBuffer: Infinity, stdio: ['ignore', 'pipe', 'pipe'], env: e })
   return { ok: !r.error && r.status === 0, out: `${r.stdout ?? ''}${r.stderr ?? ''}${r.error ? `\n${r.error.message}` : ''}` }
 }
 // The failing tests' names first, then the end of the output.
 const tail = (out) => { const names = failingTests(out); return `${names.length ? `failing tests:\n${names.join('\n')}\n…\n` : ''}${out.trim().slice(-4000)}` }
-const command = (name, cmd, env) => { const r = sh(cmd, env); record(name, r.ok, r.ok ? cmd : `${cmd}\n${tail(r.out)}`) }
+const command = (name, cmd, env, files = []) => {
+  const r = sh(cmd, env, files)
+  const shown = files.length ? `${cmd} ${files.join(' ')}` : cmd
+  record(name, r.ok, r.ok ? shown : `${shown}\n${tail(r.out)}`)
+}
 
 const timeLimits = args.includes('--time-limits')
 const [major, minor] = process.versions.node.split('.').map(Number)
@@ -89,7 +94,7 @@ const kitGates = {
     if (!tests.run) return record('tests', true, 'skipped — no settings.tests in harness/workflow.json')
     const pick = !task || args.includes('--full') ? { full: true, reason: task ? '--full' : 'not a task worktree' } : affectedTests(ROOT, base, tests)
     if (pick.full) return command('tests', tests.full, testEnv)
-    command('tests', `${tests.run} ${pick.files.map((f) => JSON.stringify(f)).join(' ')}`, testEnv)
+    command('tests', tests.run, testEnv, pick.files)
     const last = results.at(-1)
     if (last.ok) last.detail = `${pick.files.length} affected test file(s); the full suite runs in the batch merge`
   },

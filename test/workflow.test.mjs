@@ -5,17 +5,16 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, cpSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { tmpdir } from 'node:os'
-import { fileURLToPath } from 'node:url'
+import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { nextEdge, pickTasks, parseVerdict, decideMerge, isUsageLimit, stepApplies, resumePoint } from '../kit/harness/bin/workflow.mjs'
 import { instancesFrom, loadWorkflow, parseLastRun } from '../lib/project.mjs'
 import { controls } from '../lib/control.mjs'
 import { fakeClaude } from './fake-claude.mjs'
+import { kitRepo, task, KIT } from './kit-repo.mjs'
+import { settingsOf } from '../kit/harness/bin/settings.mjs'
 
-const KIT = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit')
 const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
 
 /* ---------- the runner's choices ------------------------------------------------ */
@@ -65,7 +64,7 @@ test('no new task starts past the run limit or after a stop', () => {
   const settings = { parallel: 'auto', max_parallel: 4, max_tasks_per_run: 5 }
   assert.deepEqual(pickTasks({ ready: ['a', 'b', 'c'], active: [], settings, started: 4 }), ['a'])
   assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings, started: 0, stopNew: 'usage' }), [])
-  assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings: { parallel: 1, max_tasks_per_run: 9 }, started: 0 }), ['a'])
+  assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings: settingsOf({ settings: { parallel: 1, max_tasks_per_run: 9 } }), started: 0 }), ['a'])
 })
 
 test('a reviewer verdict is read from its last json block', () => {
@@ -132,32 +131,13 @@ test('events fold into one instance per task', () => {
 /* ---------- a throwaway project ------------------------------------------------------ */
 
 function project({ simulate, extra = {} } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'net-werk-wf-'))
-  const sh = (cmd, args) => execFileSync(cmd, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-  sh('git', ['init', '-q', '-b', 'main'])
-  sh('git', ['config', 'user.name', 'test'])
-  sh('git', ['config', 'user.email', 'test@net-werk.invalid'])
-  cpSync(join(KIT, 'harness'), join(root, 'harness'), { recursive: true })
-  mkdirSync(join(root, 'harness', 'graph'), { recursive: true })
-  const task = (id, status, deps = [], owner = 'agent', phase = 'core') => writeFileSync(join(root, 'harness', 'graph', `${id}.md`),
-    `---\nid: ${id}\ntitle: Do the ${id} part\nphase: ${phase}\nstatus: ${status}\nowner: ${owner}\ndepends_on: [${deps.join(', ')}]\n${extra[id] ?? ''}acceptance:\n  - it works as described\n---\n\nBrief.\n`)
-  task('base', 'done')
-  task('alpha', 'todo', ['base'])
-  task('beta', 'todo', ['base'])
-  task('gamma', 'todo', ['base'], 'agent', 'ui')
-  task('delta', 'todo', ['alpha', 'beta'])
-  task('key', 'todo', [], 'human')
-  if (simulate) {
-    const w = JSON.parse(readFileSync(join(root, 'harness', 'workflow.json'), 'utf8'))
-    w.simulate = { step_ms: 10, ...simulate }
-    writeFileSync(join(root, 'harness', 'workflow.json'), JSON.stringify(w))
-  }
-  writeFileSync(join(root, '.gitignore'), 'harness/.loop.log\nharness/runs/\nharness/.worktrees/\n')
-  sh('git', ['add', '-A'])
-  sh('git', ['commit', '-qm', 'start'])
-  const graph = (...args) => spawnSync('node', ['harness/bin/graph.mjs', ...args], { cwd: root, encoding: 'utf8' })
-  const status = (id) => readFileSync(join(root, 'harness', 'graph', `${id}.md`), 'utf8').match(/^status: (\S+)/m)[1]
-  return { root, sh, graph, status }
+  const t = (id, status, deps = [], owner = 'agent', phase = 'core') => [`harness/graph/${id}.md`, task(id, { status, deps, owner, phase, extra: extra[id] ?? '' })]
+  const r = kitRepo(Object.fromEntries([
+    t('base', 'done'), t('alpha', 'todo', ['base']), t('beta', 'todo', ['base']), t('gamma', 'todo', ['base'], 'agent', 'ui'),
+    t('delta', 'todo', ['alpha', 'beta']), t('key', 'todo', [], 'human'),
+  ]), { workflow: simulate ? (w) => ({ ...w, simulate: { step_ms: 10, ...simulate } }) : null })
+  const graph = (...args) => spawnSync('node', ['harness/bin/graph.mjs', ...args], { cwd: r.root, encoding: 'utf8' })
+  return { ...r, graph }
 }
 
 test('several tasks may be doing when each is claimed; the single loop still holds one', () => {
@@ -259,9 +239,6 @@ test('the play button offers workflow mode only when the project has one', () =>
 
 test('a real run through a stand-in claude: logs, budget, a reviewer when asked, merges', () => {
   const p = project({ extra: { beta: 'review: task\n' } })
-  cpSync(join(KIT, 'claude', 'agents'), join(p.root, '.claude', 'agents'), { recursive: true })
-  p.sh('git', ['add', '-A'])
-  p.sh('git', ['commit', '-qm', 'agents'])
   const fake = fakeClaude()
   const run = spawnSync('node', ['harness/bin/workflow.mjs', '10'], { cwd: p.root, encoding: 'utf8', timeout: 120000, env: fake.env })
   assert.equal(run.status, 0, run.stderr)
@@ -271,7 +248,8 @@ test('a real run through a stand-in claude: logs, budget, a reviewer when asked,
   const calls = fake.calls()
   assert.ok(calls.every((c) => c.args.includes('--max-budget-usd') && c.args.includes('--model')), 'every agent gets a model and a spend limit')
   assert.ok(calls.filter((c) => c.role === 'reviewer').every((c) => c.args.includes('--disallowedTools')), 'reviewers run without write tools')
-  assert.ok(calls.every((c) => c.args.includes('--add-dir')), 'every agent can reach the run notes')
+  assert.ok(calls.every((c) => c.notesInside), 'every note an agent is pointed at is in its own checkout')
+  assert.ok(calls.filter((c) => !['researcher', 'designer'].includes(c.role)).every((c) => !c.args.includes('--add-dir')), 'only a feature step gets a folder outside its checkout')
   assert.deepEqual(calls.filter((c) => c.role === 'reviewer').map((c) => c.task), ['beta'], 'only the task marked review: task had a reviewer')
 
   const runDir = join(p.root, 'harness', 'runs', readdirSync(join(p.root, 'harness', 'runs'))[0])

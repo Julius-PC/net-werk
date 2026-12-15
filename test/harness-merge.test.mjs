@@ -8,9 +8,12 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { kitRepo, task, write } from './kit-repo.mjs'
 import { batchDue, findBreakers, runBatch, removeTask } from '../kit/harness/bin/batch-merge.mjs'
-import { runGates, checksStep, gateFailureSummary, withFullRunLock, lockDir } from '../kit/harness/bin/checks.mjs'
+import { runGates, checksStep, gateFailureSummary, lockDir } from '../kit/harness/bin/checks.mjs'
+import { withLock } from '../kit/harness/bin/lock.mjs'
+import { settingsOf, projectSettings, testsOf } from '../kit/harness/bin/settings.mjs'
 import { loadGate, pickTasks } from '../kit/harness/bin/workflow.mjs'
 
 const HOUR = 3_600_000
@@ -110,7 +113,7 @@ test('the default batch suite is verify.mjs --full --time-limits, and only it ru
   // A task's checks step, by contrast, leaves them out.
   const wt = r.worktree('later')
   write(join(wt, 'note.txt'), 'x\n')
-  const c = await checksStep({ wt, base: 'main', minutes: 2 })
+  const c = await checksStep({ wt, base: 'main', task: 'later', tests: testsOf(projectSettings(r.root)), minutes: 2 })
   assert.equal(c.outcome, 'pass', c.output)
   const last = readFileSync(join(r.root, log), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
   assert.equal(last.skip, '1')
@@ -159,7 +162,7 @@ test('gates past the time limit are stopped with every process they started, and
   for (let i = 0; i < 20 && alive; i++) { try { process.kill(pid, 0); await new Promise((s) => setTimeout(s, 100)) } catch { alive = false } }
   assert.equal(alive, false, 'the gate\'s own child was stopped too')
   assert.equal(groups.size, 0)
-  const step = await checksStep({ wt: r.root, base: 'main', minutes: 0.02, graceMs: 200 })
+  const step = await checksStep({ wt: r.root, base: 'main', task: 'a', tests: testsOf(projectSettings(r.root)), minutes: 0.02, graceMs: 200 })
   assert.equal(step.outcome, 'fail')
   assert.match(step.findings, /ran over 0.02 minutes and were stopped/)
 })
@@ -173,11 +176,29 @@ test('one full run at a time across the repo: a second waits for the first', asy
   const r = kitRepo()
   const dir = lockDir(r.root)
   const order = []
-  const slow = withFullRunLock(async () => { order.push('first in'); await new Promise((s) => setTimeout(s, 300)); order.push('first out') }, { dir, task: 'first', pollMs: 20 })
+  const slow = withLock(dir, async () => { order.push('first in'); await new Promise((s) => setTimeout(s, 300)); order.push('first out') }, { task: 'first', pollMs: 20 })
   await new Promise((s) => setTimeout(s, 30))
-  const second = withFullRunLock(async () => { order.push('second in') }, { dir, task: 'second', pollMs: 20 })
+  const second = withLock(dir, async () => { order.push('second in') }, { task: 'second', pollMs: 20 })
   await Promise.all([slow, second])
   assert.deepEqual(order, ['first in', 'first out', 'second in'])
+})
+
+test('a lock left by a process that died is taken over, not waited on for good', async () => {
+  const r = kitRepo()
+  const dir = lockDir(r.root)
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout
+  write(join(dir, 'owner.json'), JSON.stringify({ pid: Number(dead), task: 'a crashed run' }))
+  let ran = false
+  await withLock(dir, async () => { ran = true }, { task: 'next', pollMs: 20 })
+  assert.ok(ran)
+  assert.ok(!existsSync(dir), 'and it is let go after')
+})
+
+test('a batch that fails on a gate other than the tests names that gate', async () => {
+  const r = queuedRepo(['a'])
+  const suite = async () => ({ ok: false, stdout: '▸ graph\n▸ types\n\n✓ graph ok\n✗ types\n', stderr: "\n✗ gate 'types' failed\nnpx tsc --noEmit\nsrc/a.ts(3,1): error TS2322\n" })
+  const res = await runBatch(['a'], { root: r.root, base: 'main', suite })
+  assert.match(res.sentBack[0].failing[0], /^gate types failed: .*TS2322/)
 })
 
 /* ---------- load-aware slots ---------------------------------------------------------------- */
@@ -192,7 +213,7 @@ test('new tasks wait while the load per core is over the limit, and start again 
   load = 12
   assert.equal(over(), false)
   assert.match(said[1], /starting tasks again/)
-  const settings = { parallel: 'auto', max_parallel: 3 }
+  const settings = settingsOf({ settings: { max_parallel: 3 } })
   assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings, started: 0, overloaded: true }), [], 'nothing new starts while overloaded')
   assert.deepEqual(pickTasks({ ready: ['a', 'b'], active: [], settings, started: 0, overloaded: false }), ['a', 'b'])
 })

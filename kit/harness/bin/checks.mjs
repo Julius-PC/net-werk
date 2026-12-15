@@ -3,14 +3,10 @@
 // short summary of what failed. (From the net-werk kit; first built in a project's harness after
 // a checks run hung at 0% CPU for almost three hours.)
 
-import { spawn, execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim()
-const clip = (s, n) => { const o = one(s); return o.length > n ? o.slice(0, n - 1) + '…' : o }
-const clipEnd = (s, n) => { const o = one(s); return o.length > n ? '…' + o.slice(-(n - 1)) : o }
+import { clip, clipEnd, commonDir } from './proc.mjs'
+import { editedTests, untaggedClockTests } from './test-rules.mjs'
 
 /* ---------- reading test output ----------------------------------------------------------- */
 
@@ -73,9 +69,20 @@ export function runGates(cwd, args, { minutes, groups = new Set(), graceMs = 500
   })
 }
 
-/** The checks step: every gate once in the task's worktree `wt`, the tests limited to those the
- *  branch affects. Returns { outcome: 'pass' | 'fail', findings, note, output }. */
-export async function checksStep({ wt, base, minutes, groups, graceMs }) {
+/**
+ * The checks step for task `task` in its worktree `wt`. First the two test rules, from the
+ * runner's own copy of test-rules.mjs with the main checkout's `tests` settings: the branch's own
+ * copies of those files are the builder's to change, so they cannot be what checks it. Then every
+ * gate once, through the branch's verify.mjs, the tests limited to those the branch affects.
+ * Returns { outcome: 'pass' | 'fail', findings, note, output }.
+ */
+export async function checksStep({ wt, base, task, tests, minutes, groups, graceMs }) {
+  const rules = [['test-edits', editedTests(wt, { base, task, tests })], ['time-limit-tags', untaggedClockTests(wt, tests)]]
+  const broken = rules.filter(([, r]) => !r.ok)
+  if (broken.length) {
+    const output = broken.map(([name, r]) => `✗ ${name} (the runner's own check)\n${r.detail}`).join('\n\n')
+    return { outcome: 'fail', findings: broken.map(([name, r]) => `- ${name}: ${clip(r.detail, 400)}`).join('\n'), note: `${broken.map(([n]) => n).join(', ')} failed`, output }
+  }
   const r = await runGates(wt, [], { minutes, groups, graceMs, env: { HARNESS_BASE: base } })
   const output = `${r.stdout}${r.stderr}`
   if (r.timedOut) return { outcome: 'fail', findings: `- ${gatesTimedOut(minutes)}`, note: 'gates stopped at the time limit', output }
@@ -85,41 +92,7 @@ export async function checksStep({ wt, base, minutes, groups, graceMs }) {
 }
 
 /* ---------- one full run at a time ------------------------------------------------------------- */
-// The lock is a folder in the repo's shared git dir, made whole in one step (a rename of a folder
-// that already holds its owner), so a second full run finds it taken and waits. A lock whose
-// owner process has died is taken over.
 
-/** The lock folder for the repo `cwd` belongs to: the same for the main checkout and every worktree. */
-export const lockDir = (cwd) =>
-  join(execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd, encoding: 'utf8' }).trim(), 'harness-full-run.lock')
-
-const owner = (dir) => { try { return JSON.parse(readFileSync(join(dir, 'owner.json'), 'utf8')) } catch { return null } }
-const alive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
-
-function tryTake(dir, task) {
-  const tmp = mkdtempSync(`${dir}.new-`)
-  writeFileSync(join(tmp, 'owner.json'), JSON.stringify({ pid: process.pid, task, at: new Date().toISOString() }))
-  try { renameSync(tmp, dir); return true } catch { rmSync(tmp, { recursive: true, force: true }) }
-  const held = owner(dir)
-  if (held && !alive(held.pid)) {
-    // Move the dead owner's lock aside, then check it was that one: a waiter that got here first
-    // may already have put a live one in its place, which goes back.
-    const aside = `${dir}.dead-${process.pid}-${Date.now()}`
-    try { renameSync(dir, aside) } catch { return false }
-    const moved = owner(aside)
-    if (moved && alive(moved.pid)) { try { renameSync(aside, dir) } catch { /* taken meanwhile */ } return false }
-    rmSync(aside, { recursive: true, force: true })
-    return tryTake(dir, task)
-  }
-  return false
-}
-
-/** Runs `fn` while holding the full-run lock, waiting for any other holder to finish. */
-export async function withFullRunLock(fn, { dir, task = '', pollMs = 5000, say = () => {} }) {
-  let told = false
-  while (!tryTake(dir, task)) {
-    if (!told) { say(`» ${task}: waiting for ${owner(dir)?.task || 'another full run'} to finish`); told = true }
-    await sleep(pollMs)
-  }
-  try { return await fn() } finally { rmSync(dir, { recursive: true, force: true }) }
-}
+/** The full-run lock folder (lock.mjs) for the repo `cwd` belongs to: the same for the main
+ *  checkout and every worktree, so only one full suite runs at a time across them. */
+export const lockDir = (cwd) => join(commonDir(cwd), 'harness-full-run.lock')

@@ -16,14 +16,11 @@
 // with mock.timers. Accepted misses: a difference built in a helper outside the test, or in
 // another file. It is a guard, not a proof.
 
-import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseFrontmatter } from './graph.mjs'
-import { walkCode, closeOf } from './affected-tests.mjs'
-
-const git = (root, args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-const tryGit = (root, args) => { try { return git(root, args) } catch { return null } }
+import { walkCode } from './affected-tests.mjs'
+import { git, tryGit } from './proc.mjs'
 
 /** The task whose worktree `root` is (its branch is wf/<id>), or null in any other checkout. */
 export const taskOfCheckout = (root) => tryGit(root, ['rev-parse', '--abbrev-ref', 'HEAD'])?.match(/^wf\/([a-z0-9-]+)$/)?.[1] ?? null
@@ -71,6 +68,23 @@ function mayEditTests(root, base, task) {
 const TAG = /\[time-limit\]/
 const TEST_CALL = /\b(?:test|it)(?:\.(?:only|skip|todo))?\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g
 const MAX_LINES = 20
+
+/** The index of the bracket closing the one at `open` in `text`, or -1. Skips strings, not comments. */
+function closeOf(text, open) {
+  let depth = 0
+  for (let i = open; i < text.length; i++) {
+    const c = text[i]
+    if (c === '(' || c === '[' || c === '{') depth++
+    else if (c === ')' || c === ']' || c === '}') { if (--depth === 0) return i }
+    else if (c === "'" || c === '"' || c === '`') {
+      let j = i + 1
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1
+      if (j >= text.length) return -1
+      i = j
+    }
+  }
+  return -1
+}
 
 /** The tests in `text` that compare an elapsed real time without [time-limit], as { line, name }. */
 export function untaggedInText(text) {

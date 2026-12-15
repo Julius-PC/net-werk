@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { env as gitEnv } from './kit-repo.mjs'
 
 const FAKE = `#!/usr/bin/env node
-const { appendFileSync, writeFileSync, mkdirSync } = require('node:fs')
+const { appendFileSync, writeFileSync, mkdirSync, readFileSync, existsSync } = require('node:fs')
 const { execFileSync } = require('node:child_process')
 const args = process.argv.slice(2)
 const prompt = args[args.indexOf('-p') + 1] ?? ''
@@ -18,10 +18,15 @@ const role = [['builder', /You are the builder/], ['security-reviewer', /You are
   ['researcher', /You are the researcher/], ['designer', /You are the designer/], ['spec-reviewer', /You check one feature against its spec/]]
   .find(([, re]) => re.test(prompt))?.[0] ?? 'unknown'
 const task = (prompt.match(/Task \\x60([a-z0-9-]+)\\x60/) ?? [])[1]
+const checks = (prompt.match(/The checks step's result, run once on this branch: (\\S+)\\./) ?? [])[1] ?? null
+const notePaths = [...prompt.matchAll(/The feature's \\w+ note, written once[^:]*: (\\S+)/g)].map((m) => m[1])
+const inside = (p) => p.startsWith(process.cwd() + '/')
 appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({
   role, task, args: args.filter((a) => a !== prompt),
-  checks: (prompt.match(/The checks step's result, run once on this branch: (\\S+)\\./) ?? [])[1] ?? null,
+  checks, checksText: checks && existsSync(checks) ? readFileSync(checks, 'utf8') : null,
   notes: [...prompt.matchAll(/The feature's (\\w+) note, written once/g)].map((m) => m[1]),
+  // Every note it is pointed at is in its own checkout, and readable there.
+  notesInside: [checks, ...notePaths].filter(Boolean).every((p) => inside(p) && existsSync(p)),
   unreviewed: [...prompt.matchAll(/\\x60([a-z0-9-]+)\\x60 \\(no reviewer of its own\\)/g)].map((m) => m[1]),
 }) + '\\n')
 // Like the real CLI, it may write outside its working folder only into a folder given by --add-dir.
@@ -38,8 +43,20 @@ if (role === 'builder') {
   mkdirSync('test', { recursive: true })
   writeFileSync(dir + '/' + task + '.mjs', 'export const built = 1\\n')
   writeFileSync('test/' + task + '.test.mjs', "import { test } from 'node:test'\\nimport { built } from '../" + dir + "/" + task + ".mjs'\\ntest('" + task + " is built', () => { if (built !== 1) throw new Error('no') })\\n")
-  execFileSync('git', ['add', 'src', 'test'])
+  // FAKE_HARNESS: this builder also loosens the gates' settings on its branch.
+  if ((process.env.FAKE_HARNESS ?? '').split(',').includes(task)) {
+    const w = JSON.parse(readFileSync('harness/workflow.json', 'utf8'))
+    w.settings.tests = { ...w.settings.tests, protect: '^nothing$' }
+    writeFileSync('harness/workflow.json', JSON.stringify(w, null, 2))
+  }
+  execFileSync('git', ['add', '-A', 'src', 'test', 'harness'])
   execFileSync('git', ['commit', '-qm', 'build(' + task + '): fake'])
+}
+// FAKE_REVIEWER_COMMITS: this task's reviewer commits a change of its own, through the shell.
+if (role === 'reviewer' && (process.env.FAKE_REVIEWER_COMMITS ?? '').split(',').includes(task)) {
+  writeFileSync('reviewer-was-here.txt', 'x')
+  execFileSync('git', ['add', 'reviewer-was-here.txt'])
+  execFileSync('git', ['commit', '-qm', 'reviewer: sneaked in'])
 }
 if (role === 'reviewer' || role === 'security-reviewer') text = '\\x60\\x60\\x60json\\n{"verdict": "pass", "sensitive": false, "findings": []}\\n\\x60\\x60\\x60'
 if (role === 'spec-reviewer') text = '\\x60\\x60\\x60json\\n{"converged": true, "checked": 1, "gaps": []}\\n\\x60\\x60\\x60'
@@ -51,7 +68,7 @@ const dirs = []
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
 
 /** Install the fake: `env` puts it first on PATH; `calls()` reads what it was asked to do. */
-export function fakeClaude({ sensitive = [] } = {}) {
+export function fakeClaude({ sensitive = [], harness = [], reviewerCommits = [] } = {}) {
   const bin = mkdtempSync(join(tmpdir(), 'net-werk-fake-claude-'))
   dirs.push(bin)
   writeFileSync(join(bin, 'claude'), FAKE)
@@ -59,7 +76,7 @@ export function fakeClaude({ sensitive = [] } = {}) {
   const log = join(bin, 'calls.jsonl')
   writeFileSync(log, '')
   return {
-    env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: log, FAKE_SENSITIVE: sensitive.join(',') },
+    env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, FAKE_CLAUDE_LOG: log, FAKE_SENSITIVE: sensitive.join(','), FAKE_HARNESS: harness.join(','), FAKE_REVIEWER_COMMITS: reviewerCommits.join(',') },
     calls: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)),
   }
 }

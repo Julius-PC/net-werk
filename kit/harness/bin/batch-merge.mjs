@@ -10,19 +10,13 @@
 // does not merge cleanly counts as breaking it. Merged tasks' worktrees and branches are removed.
 // (From the net-werk kit; first built in a project's harness, where it replaced a full run per task.)
 
-import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { runGates, gatesTimedOut, failingTests, lockDir, withFullRunLock } from './checks.mjs'
+import { runGates, gatesTimedOut, gateFailure, lockDir } from './checks.mjs'
+import { withLock } from './lock.mjs'
+import { clip, clipEnd, run } from './proc.mjs'
 
 const HOUR = 3_600_000
-const clip = (s, n = 300) => { const o = String(s ?? '').replace(/\s+/g, ' ').trim(); return o.length > n ? o.slice(0, n - 1) + '…' : o }
-
-/** A command in `cwd`: { ok, stdout, stderr }. */
-export const run = (cmd, args, { cwd } = {}) => new Promise((res) => {
-  execFile(cmd, args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) =>
-    res({ ok: !err, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }))
-})
 
 /* ---------- pure parts ---------------------------------------------------------- */
 
@@ -32,7 +26,7 @@ export const run = (cmd, args, { cwd } = {}) => new Promise((res) => {
  * would hold the queue for good. Otherwise: `size` or more queued, the oldest queued for `everyMs`,
  * or `idle`: no task is running and none can start, so the queue is what everything waits on.
  */
-export function batchDue({ queued, oldestAt, now, size = 4, everyMs = HOUR, overloaded = false, idle = false }) {
+export function batchDue({ queued, oldestAt, now, size, everyMs, overloaded = false, idle = false }) {
   if (!queued.length) return false
   if (overloaded) return now - oldestAt >= Math.max(2 * everyMs, 2 * HOUR)
   return idle || queued.length >= size || now - oldestAt >= everyMs
@@ -48,6 +42,13 @@ export async function findBreakers(ids, check, known = null) {
   return [...(await findBreakers(ids.slice(0, mid), check)), ...(await findBreakers(ids.slice(mid), check))]
 }
 
+/** What a failed full run names: its failing tests, or else the gate that failed and its last lines. */
+function whatFailed(out) {
+  const f = gateFailure(out)
+  if (f.tests.length) return f.tests.map((l) => l.replace(/^not ok \d+ - |^✖ /, ''))
+  return [`${f.gates.length ? `gate ${f.gates.join(', ')} failed` : 'the full run failed'}: ${clipEnd(f.last.join(' ⏎ '), 300)}`]
+}
+
 /* ---------- git steps the runner and approve.mjs share ------------------------------------- */
 
 /** The merge commit of `branch` in the checkout `cwd`, with task `id` marked done in it. A failed
@@ -57,12 +58,12 @@ export async function mergeCommit(id, title, branch, how, cwd) {
   if (!m.ok) {
     const files = (await run('git', ['diff', '--name-only', '--diff-filter=U'], { cwd })).stdout.split('\n').filter(Boolean)
     await run('git', ['merge', '--abort'], { cwd })
-    return { ok: false, files, note: `merge failed: ${clip(m.stdout + m.stderr)}` }
+    return { ok: false, files, note: `merge failed: ${clip(m.stdout + m.stderr, 300)}` }
   }
   await run('node', ['harness/bin/graph.mjs', 'set', id, 'done'], { cwd })
   await run('git', ['add', join('harness', 'graph', `${id}.md`)], { cwd })
   const c = await run('git', ['commit', '-qm', `task(${id}): ${title}`, '-m', `${how} on ${branch}.`], { cwd })
-  if (!c.ok) { await run('git', ['merge', '--abort'], { cwd }); return { ok: false, note: `commit failed: ${clip(c.stderr)}` } }
+  if (!c.ok) { await run('git', ['merge', '--abort'], { cwd }); return { ok: false, note: `commit failed: ${clip(c.stderr, 300)}` } }
   return { ok: true }
 }
 
@@ -89,8 +90,8 @@ export async function removeTask(root, branch, wt, { say = () => {} } = {}) {
  * time across the repo. Returns the ids merged, the ids sent back with what failed, and the ids
  * left queued.
  */
-export async function runBatch(ids, { root, base, minutes = 30, groups = new Set(), graceMs, suite = null, prepare = async () => {}, lock = (f) => f(), say = () => {}, emit = () => {} }) {
-  const runSuite = suite ?? ((wt) => withFullRunLock(() => runGates(wt, ['--full', '--time-limits'], { minutes, groups, graceMs, env: { HARNESS_BASE: base } }), { dir: lockDir(root), task: 'the batch merge', say }))
+export async function runBatch(ids, { root, base, minutes, groups = new Set(), graceMs, suite = null, prepare = async () => {}, lock = (f) => f(), say = () => {}, emit = () => {} }) {
+  const runSuite = suite ?? ((wt) => withLock(lockDir(root), () => runGates(wt, ['--full', '--time-limits'], { minutes, groups, graceMs, env: { HARNESS_BASE: base } }), { task: 'the batch merge', say }))
   const git = (args, cwd = root) => run('git', args, { cwd })
   const titleOf = (id) => readFileSync(join(root, 'harness', 'graph', `${id}.md`), 'utf8').match(/^title:\s+(.*)$/m)?.[1] ?? id
   const tag = Date.now().toString(36)
@@ -118,10 +119,9 @@ export async function runBatch(ids, { root, base, minutes = 30, groups = new Set
     await prepare(wt)
     if (subset.length < ids.length) emit('batch-split', { tasks: subset })
     const r = await runSuite(wt)
-    const out = `${r.stdout ?? ''}${r.stderr ?? ''}`
-    const failing = r.timedOut ? [gatesTimedOut(minutes)] : r.ok ? [] : failingTests(out).map((l) => l.replace(/^not ok \d+ - |^✖ /, ''))
-    say(`» batch: ${subset.join(', ')}: full suite ${r.ok ? 'passed' : `failed${failing.length ? ` (${failing.slice(0, 3).join('; ')})` : ''}`}`)
-    return { ok: r.ok, failing: failing.length || r.ok ? failing : [out.trim().slice(-300)], at, branch, wt }
+    const failing = r.timedOut ? [gatesTimedOut(minutes)] : r.ok ? [] : whatFailed(`${r.stdout ?? ''}${r.stderr ?? ''}`)
+    say(`» batch: ${subset.join(', ')}: full suite ${r.ok ? 'passed' : `failed (${failing.slice(0, 3).join('; ')})`}`)
+    return { ok: r.ok, failing, at, branch, wt }
   }
 
   // Land a passing check by fast-forward. If the base moved meanwhile and only task files changed

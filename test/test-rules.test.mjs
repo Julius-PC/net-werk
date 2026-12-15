@@ -10,6 +10,8 @@ import { readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { kitRepo, task, write, KIT } from './kit-repo.mjs'
 import { untaggedInText } from '../kit/harness/bin/test-rules.mjs'
+import { checksStep } from '../kit/harness/bin/checks.mjs'
+import { projectSettings, testsOf } from '../kit/harness/bin/settings.mjs'
 
 const WORKFLOW = JSON.parse(readFileSync(join(KIT, 'harness', 'workflow.json'), 'utf8'))
 
@@ -68,6 +70,23 @@ test('a test listed in the task\'s may_edit_tests on the base may change; the bu
   writeFileSync(file, readFileSync(file, 'utf8').replace('acceptance:', 'may_edit_tests:\n  - test/old.test.mjs\nacceptance:'))
   r.sh('git', ['commit', '-qam', 'build(alpha): grant myself'], wa)
   assert.equal(gate(r, wa).status, 1, 'the list is read from main, not from the branch')
+})
+
+test('the checks step runs the test rules from the runner, so a branch that loosens its own gates still fails', async () => {
+  const r = repo()
+  const wt = r.worktree('alpha')
+  // The builder weakens a test, then makes its own gates look away: a settings change, and a
+  // verify.mjs that always passes.
+  writeFileSync(join(wt, 'test', 'old.test.mjs'), "import { test } from 'node:test'\ntest.skip('a is 1', () => {})\n")
+  const w = JSON.parse(readFileSync(join(wt, 'harness', 'workflow.json'), 'utf8'))
+  w.settings.tests = { ...w.settings.tests, pattern: '^never$', protect: '^never$' }
+  writeFileSync(join(wt, 'harness', 'workflow.json'), JSON.stringify(w))
+  writeFileSync(join(wt, 'harness', 'bin', 'verify.mjs'), "console.log('✓ 1 gate(s) passed')\n")
+  r.sh('git', ['commit', '-qam', 'build(alpha): look away'], wt)
+  assert.equal(r.node(['harness/bin/verify.mjs'], { cwd: wt }).status, 0, 'its own gates pass')
+  const c = await checksStep({ wt, base: 'main', task: 'alpha', tests: testsOf(projectSettings(r.root)), minutes: 1 })
+  assert.equal(c.outcome, 'fail')
+  assert.match(c.findings, /test-edits: .*test\/old\.test\.mjs/)
 })
 
 test('outside a task worktree the test-edits gate skips and says so', () => {

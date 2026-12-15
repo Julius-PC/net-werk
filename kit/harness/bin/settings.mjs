@@ -15,6 +15,20 @@ export const SENSITIVE_WORDS = String.raw`\b(password|passwd|secret|api[_-]?key|
 export const TEST_FILE = String.raw`\.(test|spec)\.[cm]?[jt]sx?$`
 export const TEST_DIRS = String.raw`(^|/)(test|tests|__tests__|fixtures)/`
 
+// Files the harness writes for itself; they change no test and do not count toward a task's size.
+export const HARNESS_OWN = /^harness\/(graph|runs|features)\/|^harness\/converge\.json$/
+// Lockfiles: they change with any added package and do not count toward a task's size.
+export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$/
+// The harness's own machinery: its gates and scripts, settings, schema, prompts and agents, the
+// feature notes every builder reads, and the converge record. A builder that changes any of these
+// could loosen the checks for itself and every later task, so a branch that does always gets a
+// reviewer, the security reviewer, and a person's approval (as does one that changes another
+// task's file; its own is ignored).
+export const MACHINERY = /^harness\/(bin|schema|prompts|features)\/|^harness\/(workflow|converge)\.json$|^\.claude\//
+
+// How packages are installed when settings.packages does not say.
+export const PACKAGES_INSTALL = 'npm ci --prefer-offline --no-audit --no-fund --loglevel=error'
+
 const DEFAULTS = {
   parallel: 'auto',
   max_parallel: 3,
@@ -30,16 +44,30 @@ const DEFAULTS = {
   packages: null,
   worktree_setup: null,
   max_tasks_per_run: 12,
+  max_cost_usd_per_run: null,
+  max_cost_usd_per_agent: null,
+  sensitive: { paths: SENSITIVE_PATHS, words: SENSITIVE_WORDS },
+  check_commands: [],
+  allowed_tools: [],
+  claude_args: [],
+  converge: { when: 'off', agent: 'spec-reviewer', max_rounds: 3 },
 }
+const NESTED = ['big_task', 'batch', 'sensitive', 'converge']
+const isObject = (v) => v != null && typeof v === 'object' && !Array.isArray(v)
 
 const positive = (v) => typeof v === 'number' && v > 0
 
 /** The settings object of `workflow` with defaults filled in. Throws on a value that cannot work. */
 export function settingsOf(workflow) {
-  const s = { ...DEFAULTS, ...(workflow?.settings ?? {}) }
-  s.big_task = { ...DEFAULTS.big_task, ...(workflow?.settings?.big_task ?? {}) }
-  s.batch = { ...DEFAULTS.batch, ...(workflow?.settings?.batch ?? {}) }
+  const given = workflow?.settings ?? {}
   const bad = (what) => { throw new Error(`workflow.json settings.${what}`) }
+  for (const k of NESTED) if (given[k] != null && !isObject(given[k])) bad(`${k} must be an object like ${JSON.stringify(DEFAULTS[k])}`)
+  const s = { ...DEFAULTS, ...given }
+  for (const k of NESTED) s[k] = { ...DEFAULTS[k], ...(given[k] ?? {}) }
+  for (const k of ['check_commands', 'allowed_tools', 'claude_args']) if (!Array.isArray(s[k])) bad(`${k} must be a list`)
+  if (s.parallel !== 'auto' && !(Number(s.parallel) > 0)) bad('parallel must be "auto" or a number')
+  if (!(Number.isInteger(s.max_parallel) && s.max_parallel > 0)) bad('max_parallel must be a whole number above 0')
+  if (!positive(s.max_tasks_per_run)) bad('max_tasks_per_run must be a positive number')
   if (!positive(s.max_load_per_core)) bad('max_load_per_core must be a positive number')
   if (!positive(s.checks_timeout_minutes)) bad('checks_timeout_minutes must be a positive number')
   if (!(Number.isInteger(s.batch.size) && s.batch.size > 0 && positive(s.batch.every_minutes))) bad('batch must be like {"size": 4, "every_minutes": 60}')

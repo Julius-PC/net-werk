@@ -20,25 +20,30 @@
 //   {"dirs": [".", "web"], "install": "npm ci --prefer-offline --no-audit --no-fund"}
 // Without it, the root's package-lock.json is used if there is one. The main checkout keeps its
 // own node_modules: only worktrees are linked.
+//
+// A builder can still write inside the shared install through its link. So the batch merge's
+// full run, the one check before code reaches the base, does not use the shared installs: its
+// worktree gets an install of its own (own: true), which goes with it.
 
 import { createHash } from 'node:crypto'
-import { execFileSync, exec } from 'node:child_process'
+import { exec } from 'node:child_process'
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, readlinkSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { excludeEverywhere, mainCheckout } from './proc.mjs'
+import { withLock } from './lock.mjs'
+import { PACKAGES_INSTALL } from './settings.mjs'
 
 const LOCK = 'package-lock.json'
 const STAMP = '.harness-packages.json'
-const DEFAULT_INSTALL = 'npm ci --prefer-offline --no-audit --no-fund --loglevel=error'
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const sha = (s) => createHash('sha256').update(s).digest('hex')
 
 /** The package folders and install command for the checkout at `root`, from settings.packages. */
 export function packagesOf(settings, root) {
   const p = settings.packages
-  if (p === false) return { dirs: [], install: DEFAULT_INSTALL }
+  if (p === false) return { dirs: [], install: PACKAGES_INSTALL }
   const dirs = p?.dirs ?? (existsSync(join(root, LOCK)) ? ['.'] : [])
-  return { dirs, install: p?.install ?? DEFAULT_INSTALL }
+  return { dirs, install: p?.install ?? PACKAGES_INSTALL }
 }
 
 /** Which shared install a package folder needs: its lockfile, package.json, Node version and install command. */
@@ -69,13 +74,7 @@ export function storeIsGood(store) {
 export async function ensureStore(store, dir, { install, exec, say = () => {}, pollMs = 2000 }) {
   if (storeIsGood(store)) return { ok: true, installed: false }
   mkdirSync(dirname(store), { recursive: true })
-  const lock = `${store}.lock`
-  for (;;) {
-    try { mkdirSync(lock); break } catch { /* another worktree is installing it */ }
-    await sleep(pollMs)
-    if (storeIsGood(store)) return { ok: true, installed: false }
-  }
-  try {
+  const install1 = async () => {
     if (storeIsGood(store)) return { ok: true, installed: false }
     if (existsSync(store)) { say(`» packages: ${store} changed since it was installed; installing it again`); rmSync(store, { recursive: true, force: true }) }
     const tmp = `${store}.tmp-${process.pid}`
@@ -90,9 +89,9 @@ export async function ensureStore(store, dir, { install, exec, say = () => {}, p
     writeFileSync(join(tmp, STAMP), JSON.stringify({ at: new Date().toISOString(), contents: contents(join(tmp, 'node_modules')) }) + '\n')
     renameSync(tmp, store)
     return { ok: true, installed: true }
-  } finally {
-    rmSync(lock, { recursive: true, force: true })
   }
+  // Another worktree installing the same store holds the lock; once its install is good, use it.
+  return (await withLock(`${store}.lock`, install1, { task: 'packages', pollMs, ready: () => storeIsGood(store) })) ?? { ok: true, installed: false }
 }
 
 const isLink = (p) => { try { return lstatSync(p).isSymbolicLink() } catch { return false } }
@@ -102,7 +101,7 @@ const isLink = (p) => { try { return lstatSync(p).isSymbolicLink() } catch { ret
  * lockfile (`main` is the main checkout, which holds harness/.packages). Relinks only what changed.
  * A folder whose shared install fails gets its own install instead, and says so. Returns the lines said.
  */
-export async function linkPackages(wt, { main, settings, exec = shell, say = () => {} }) {
+export async function linkPackages(wt, { main, settings, own = false, exec = shell, say = () => {} }) {
   const { dirs, install } = packagesOf(settings, wt)
   const told = []
   const tell = (l) => { told.push(l); say(l) }
@@ -110,6 +109,12 @@ export async function linkPackages(wt, { main, settings, exec = shell, say = () 
     const dir = resolve(wt, rel)
     if (!existsSync(join(dir, 'package.json'))) continue
     const nm = join(dir, 'node_modules')
+    if (own) {
+      if (isLink(nm)) unlinkSync(nm)
+      const r = await exec(install, dir)
+      tell(r.ok ? `» packages: ${rel}: installed for this checkout only` : `» packages: ${rel}: install failed: ${String(r.out ?? '').trim().slice(-300)}`)
+      continue
+    }
     const store = storeFor(main, rel, installKey(dir, install))
     const s = await ensureStore(store, dir, { install, exec, say: tell })
     if (!s.ok) {
@@ -122,21 +127,11 @@ export async function linkPackages(wt, { main, settings, exec = shell, say = () 
     const target = join(store, 'node_modules')
     if (isLink(nm) && readlinkSync(nm) === target) continue
     rmSync(nm, { recursive: true, force: true })
-    ignoreLinks(wt)
+    excludeEverywhere(wt, 'node_modules', 'shared package installs, linked by harness/bin/packages.mjs')
     symlinkSync(target, nm, 'dir')
     tell(`» packages: ${rel}: linked to ${s.installed ? 'a new' : 'the'} shared install ${store.split('/').pop()}`)
   }
   return told
-}
-
-/** A node_modules link is a file to git, which `node_modules/` in .gitignore does not cover: it is
- *  ignored for every checkout of the repo in its info/exclude, or merged worktrees could not be removed. */
-function ignoreLinks(wt) {
-  const exclude = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], { cwd: wt, encoding: 'utf8' }).trim()
-  const text = existsSync(exclude) ? readFileSync(exclude, 'utf8') : ''
-  if (text.split('\n').includes('node_modules')) return
-  mkdirSync(dirname(exclude), { recursive: true })
-  writeFileSync(exclude, `${text}${text && !text.endsWith('\n') ? '\n' : ''}# shared package installs, linked by harness/bin/packages.mjs\nnode_modules\n`)
 }
 
 /** Stores no worktree links to, except the newest per package folder: removed. Returns their names. */
@@ -147,7 +142,7 @@ export function prunePackages(main, worktrees) {
   for (const wt of worktrees) {
     for (const nm of findLinks(wt)) { try { used.add(dirname(realpathSync(nm))) } catch { /* dangling */ } }
   }
-  const stores = readdirSync(root).filter((n) => !/\.(lock|tmp-\d+)$/.test(n)).map((n) => join(root, n))
+  const stores = readdirSync(root).filter((n) => !/\.(lock|tmp-\d+)(\.|$)/.test(n)).map((n) => join(root, n))
   const newest = new Map()
   for (const s of stores) {
     const dir = s.slice(0, s.lastIndexOf('-'))
@@ -176,8 +171,18 @@ export function shell(cmd, cwd) {
   return new Promise((res) => exec(cmd, { cwd, maxBuffer: 64 << 20 }, (err, stdout, stderr) => res({ ok: !err, out: `${stdout}${stderr}` })))
 }
 
-/** The main checkout of the repo `cwd` is in. */
-export const mainCheckout = (cwd) => dirname(execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd, encoding: 'utf8' }).trim())
+/**
+ * A task's or a batch's worktree readied for its agents and the gates: node_modules linked to the
+ * shared install for its lockfile (or, with `own`, installed for it alone), then
+ * settings.worktree_setup if any. `main` is the main checkout.
+ */
+export async function prepareWorktree(id, wt, { main, settings, own = false, say = () => {} }) {
+  await linkPackages(wt, { main, settings, own, say: (l) => say(l.replace('» packages', `» ${id}: packages`)) })
+  if (settings.worktree_setup) {
+    const r = await shell(settings.worktree_setup, wt)
+    if (!r.ok) say(`» ${id}: worktree setup failed: ${r.out.slice(-400)}`)
+  }
+}
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { projectSettings } = await import('./settings.mjs')

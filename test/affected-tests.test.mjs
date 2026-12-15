@@ -13,7 +13,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -60,7 +60,7 @@ function project() {
     if (commit) { r.sh('git', ['add', '-A'], wt); r.sh('git', ['commit', '-q', '--allow-empty', '-m', 'build(t): change'], wt) }
     writeFileSync(log, '')
     const out = r.node(['harness/bin/verify.mjs', gate, ...args], { cwd: wt, env: { RAN_LOG: log } })
-    return { out, tests: readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).sort() }
+    return { out, wt, tests: readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).sort() }
   }
   return { ...r, ran }
 }
@@ -127,6 +127,14 @@ test('--full, and the main checkout, always run the full suite', () => {
   const out = p.node(['harness/bin/verify.mjs', 'tests'], { env: { RAN_LOG: log } })
   assert.equal(out.status, 0, out.stderr)
   assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').sort(), ALL)
+})
+
+test('a test file name is never read by the shell', () => {
+  const p = project()
+  const name = 'test/$(touch pwned)`touch pwned2`.test.mjs'
+  const { out, wt, tests } = p.ran({ [name]: logged(name, "import { a } from '../src/a.mjs'"), 'src/a.mjs': 'export const a = 5\n' })
+  assert.deepEqual(tests, ['test/a.test.mjs', 'test/b.test.mjs', name].sort(), out.stdout + out.stderr)
+  assert.ok(!existsSync(join(wt, 'pwned')) && !existsSync(join(wt, 'pwned2')), 'the name ran no command')
 })
 
 test('an affected run still fails when a selected test fails', () => {

@@ -29,7 +29,8 @@
 // Writes:
 //   harness/runs/<run>/events.jsonl              one JSON object per line (what net-werk reads)
 //   harness/runs/<run>/agents/<task>-<step>-<attempt>.log   each agent's tool calls, live
-//   harness/runs/<run>/notes/<task>-checks.md    the checks step's result, which a reviewer reads
+//   harness/runs/<run>/notes/<task>-checks.md    the checks step's result (a copy goes into the task's
+//                                                worktree, harness/.notes/, for its reviewer)
 //   harness/features/<feature>/research.md, design.md       the feature's notes, committed
 //   harness/.loop.log                            run header, one line per step, the stop line
 //
@@ -37,17 +38,20 @@
 // started max-tasks tasks, the run's spend limit is reached, or Claude reports a usage limit.
 // Tasks already running finish first. Nothing is pushed.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, unlinkSync, realpathSync } from 'node:fs'
-import { join, dirname, basename, resolve, sep } from 'node:path'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, openSync, closeSync, readdirSync, copyFileSync, realpathSync } from 'node:fs'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawn, execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { loadavg, availableParallelism } from 'node:os'
-import { featuresToCheck, parseConvergence, gapTasks, specOf, splitSpec, featureKey, featureText, markBuilt } from './converge.mjs'
-import { parseFrontmatter, serialize } from './graph.mjs'
-import { settingsOf, SENSITIVE_PATHS, SENSITIVE_WORDS } from './settings.mjs'
+import { convergeRound } from './converge.mjs'
+import { parseFrontmatter } from './graph.mjs'
+import { settingsOf, testsOf, HARNESS_OWN, LOCKFILES, MACHINERY } from './settings.mjs'
 import { checksStep } from './checks.mjs'
 import { batchDue, runBatch } from './batch-merge.mjs'
-import { linkPackages, prunePackages } from './packages.mjs'
+import { prepareWorktree, prunePackages } from './packages.mjs'
+import { featureNotes, featureOf, notesOf } from './features.mjs'
+import { simulateAgent } from './simulate.mjs'
+import { clip, clock, excludeEverywhere, run as runIn, sleep } from './proc.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -91,15 +95,15 @@ export function resumePoint(workflow, ends) {
 // max_parallel. While the machine is overloaded nothing new starts; running tasks carry on.
 export function pickTasks({ ready, active, settings, started, stopNew, overloaded = false }) {
   if (stopNew || overloaded) return []
-  const cap = settings.parallel === 'auto' ? settings.max_parallel ?? 3 : Number(settings.parallel) || 1
+  const cap = settings.parallel === 'auto' ? settings.max_parallel : Number(settings.parallel)
   const free = Math.max(0, cap - active.length)
-  const left = Math.max(0, (settings.max_tasks_per_run ?? Infinity) - started)
+  const left = Math.max(0, settings.max_tasks_per_run - started)
   return ready.filter((id) => !active.includes(id)).slice(0, Math.min(free, left))
 }
 
 // Whether new tasks wait because the machine is overloaded: the 1-minute load average per core is
 // above `max` (settings.max_load_per_core). Says one line when a hold starts and one when it ends.
-export function loadGate({ max = 2, load = () => loadavg()[0], cores = () => availableParallelism(), say = () => {} } = {}) {
+export function loadGate({ max, load = () => loadavg()[0], cores = () => availableParallelism(), say = () => {} } = {}) {
   let holding = false
   return () => {
     const l = load()
@@ -113,43 +117,46 @@ export function loadGate({ max = 2, load = () => loadavg()[0], cores = () => ava
 }
 
 /**
- * Does a checked task get its own reviewer, and the security reviewer? `changed` is the branch's
- * files against the base, `added` its added lines, `lines` its changed line count. Sensitive
- * (sign-in, personal data, money, keys: by path or by an added line) gets both; big (more than
- * big_task.lines changed lines or big_task.files files) gets the reviewer; so does a task the
- * planner marked `review: task`. Everything else is reviewed with its feature at converge.
- * Returns the flags stepApplies reads, and one line saying why.
+ * Does a checked task get its own reviewer, and the security reviewer? `files` are the branch's
+ * changed files against the base, each with its changed line count, and `added` its added lines.
+ * `settings` are filled in (settingsOf).
+ *   - It changes the harness itself (MACHINERY, or another task's file): both reviewers, and a
+ *     person approves it, because it could loosen the checks for every later task.
+ *   - Sensitive (sign-in, personal data, money, keys: by path or by an added line): both.
+ *   - Big (more than big_task.lines changed lines or big_task.files files): the reviewer.
+ *   - Marked `review: task` by the planner: the reviewer.
+ * Everything else is reviewed with its feature at converge. The task's own file, the harness's
+ * own files and lockfiles do not count toward its size. Returns the flags stepApplies reads, and
+ * one line saying why.
  */
-export function reviewNeeded({ task = {}, changed = [], added = '', lines = 0, settings }) {
-  const s = settingsOf({ settings })
-  const paths = new RegExp(s.sensitive?.paths ?? SENSITIVE_PATHS, 'i')
-  const words = new RegExp(s.sensitive?.words ?? SENSITIVE_WORDS, 'i')
-  const files = changed.filter((f) => !/^harness\/(graph|features)\//.test(f) && !/(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/.test(f))
-  const path = files.find((f) => paths.test(f))
+export function reviewNeeded({ task = {}, files = [], added = '', settings }) {
+  const paths = new RegExp(settings.sensitive.paths, 'i')
+  const words = new RegExp(settings.sensitive.words, 'i')
+  const theirs = files.filter((f) => f.path !== `harness/graph/${task.id}.md`)
+  const machinery = theirs.find((f) => MACHINERY.test(f.path) || f.path.startsWith('harness/graph/'))?.path
+  const counted = theirs.filter((f) => !HARNESS_OWN.test(f.path) && !LOCKFILES.test(f.path))
+  const lines = counted.reduce((n, f) => n + f.lines, 0)
+  const path = counted.find((f) => paths.test(f.path))?.path
   const word = String(added).match(words)?.[0]
-  const sensitive = path ? `it changes ${path}` : word ? `an added line mentions "${word}"` : null
-  const big = lines > s.big_task.lines ? `${lines} changed lines (over ${s.big_task.lines})` : files.length > s.big_task.files ? `${files.length} files (over ${s.big_task.files})` : null
+  const sensitive = machinery ? `it changes the harness itself (${machinery})` : path ? `it changes ${path}` : word ? `an added line mentions "${word}"` : null
+  const { lines: maxLines, files: maxFiles } = settings.big_task
+  const big = lines > maxLines ? `${lines} changed lines (over ${maxLines})` : counted.length > maxFiles ? `${counted.length} files (over ${maxFiles})` : null
   const forced = task.review === 'task' ? 'the planner asked for its own review' : null
-  const every = s.review === 'every-task'
-  const security = s.security === 'every-task' || (!!sensitive && s.security !== 'off')
-  const flags = { sensitive: !!sensitive, big: !!big, forced: !!forced, every, security }
-  const why = sensitive ? `sensitive: ${sensitive}` : big ? `big: ${big}` : forced ?? (every ? 'this project reviews every task' : `small and not sensitive (${lines} lines, ${files.length} files): reviewed with its feature at converge`)
+  const every = settings.review === 'every-task'
+  const security = !!machinery || settings.security === 'every-task' || (!!sensitive && settings.security !== 'off')
+  const flags = { sensitive: !!sensitive, harness: !!machinery, big: !!big, forced: !!forced, every, security }
+  const why = sensitive ? `sensitive: ${sensitive}` : big ? `big: ${big}` : forced ?? (every ? 'this project reviews every task' : `small and not sensitive (${lines} lines, ${counted.length} files): reviewed with its feature at converge`)
   return { ...flags, reviewed: sensitive || big || forced || every ? 'task' : 'feature', why }
-}
-
-// The feature a task belongs to: its spec: (a file, or file#section), and a folder-safe name for
-// its notes. Null for a task with no spec: it has no feature notes.
-export function featureOf(task) {
-  const spec = specOf(task)
-  if (!spec) return null
-  const { file, anchor } = splitSpec(spec)
-  const slug = [basename(file).replace(/\.md$/, ''), anchor].filter(Boolean).join('-').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'feature'
-  return { spec, slug }
 }
 
 // Commands a reviewer may not run: the checks step already ran them once, and its result is in
 // the reviewer's assignment.
 export const CHECK_COMMANDS = ['node harness/bin/verify.mjs', 'npm test', 'npm run test', 'npm run build', 'npx tsc', 'node --test', 'npx vitest', 'npx jest', 'pnpm test', 'yarn test']
+
+// Commands that change a branch, which a reviewer may not run. This is a first fence only: a
+// shell can reach the same ends other ways, so the runner also puts the branch back to the commit
+// it had before the reviewer started, whatever the reviewer did.
+export const BRANCH_COMMANDS = ['git commit', 'git reset', 'git push', 'git checkout', 'git switch', 'git restore', 'git rebase', 'git merge', 'git cherry-pick', 'git revert', 'git am', 'git apply', 'git stash', 'git add', 'git rm', 'git mv', 'git clean', 'git branch', 'git tag', 'git update-ref', 'git worktree', 'rm']
 
 // The claude CLI arguments for one agent step (everything but -p and the prompt).
 export function agentArgs(step, settings, { addDirs = [] } = {}) {
@@ -158,11 +165,11 @@ export function agentArgs(step, settings, { addDirs = [] } = {}) {
   // Each agent session stops itself at the per-agent limit; the run's limit only stops new tasks.
   if (settings.max_cost_usd_per_agent) args.push('--max-budget-usd', String(settings.max_cost_usd_per_agent))
   const deny = []
-  if (/reviewer$/.test(step.agent)) deny.push('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
-  if (step.agent === 'reviewer' || step.agent === 'security-reviewer') deny.push(...[...CHECK_COMMANDS, ...(settings.check_commands ?? [])].map((c) => `Bash(${c}:*)`))
+  if (/reviewer$/.test(step.agent)) deny.push('Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...BRANCH_COMMANDS.map((c) => `Bash(${c}:*)`))
+  if (step.agent === 'reviewer' || step.agent === 'security-reviewer') deny.push(...[...CHECK_COMMANDS, ...settings.check_commands].map((c) => `Bash(${c}:*)`))
   if (deny.length) args.push('--disallowedTools', ...deny)
-  if (settings.allowed_tools?.length) args.push('--allowedTools', ...settings.allowed_tools)
-  if (settings.claude_args) args.push(...settings.claude_args)
+  if (settings.allowed_tools.length) args.push('--allowedTools', ...settings.allowed_tools)
+  args.push(...settings.claude_args)
   if (step.claude_args) args.push(...step.claude_args)
   for (const d of addDirs) args.push('--add-dir', d)
   return args
@@ -184,8 +191,10 @@ export function parseVerdict(text) {
 
 // Merge on its own, or wait for a person? A conflict always waits; a sensitive task waits
 // unless the project chose to merge everything.
-export function decideMerge({ sensitive, conflict, merge }) {
+export function decideMerge({ sensitive, conflict, merge, harness = null }) {
   if (conflict) return { wait: true, reason: 'The branch conflicts with the base branch. Resolve it by hand, or send it back.' }
+  // Whatever the project chose: a change to the checks themselves is a person's to accept.
+  if (harness) return { wait: true, reason: `It changes the harness's own checks, settings or agents: ${harness}` }
   if (merge === 'always') return { wait: false }
   if (merge === 'never') return { wait: true, reason: 'This project approves every task by hand.' }
   if (sensitive) return { wait: true, reason: `The security reviewer marked it sensitive: ${sensitive}` }
@@ -217,10 +226,8 @@ export function stopAgents(groups, sig = 'SIGTERM', kill = process.kill) {
 
 /* ---------- plumbing --------------------------------------------------------- */
 
-const run = (cmd, args, opts = {}) => new Promise((res) => {
-  execFile(cmd, args, { cwd: ROOT, maxBuffer: 32 * 1024 * 1024, ...opts }, (err, stdout, stderr) =>
-    res({ ok: !err, code: err ? err.code ?? 1 : 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }))
-})
+// Commands run in the main checkout unless told otherwise.
+const run = (cmd, args, opts = {}) => runIn(cmd, args, { cwd: ROOT, ...opts })
 const graph = (...args) => run('node', ['harness/bin/graph.mjs', ...args])
 
 // Every git command and status write in the main checkout goes through this one queue, so two
@@ -228,10 +235,7 @@ const graph = (...args) => run('node', ['harness/bin/graph.mjs', ...args])
 let queue = Promise.resolve()
 const serial = (fn) => { const p = queue.then(fn, fn); queue = p.catch(() => {}); return p }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const clock = () => new Date().toTimeString().slice(0, 8)
 const stripFrontmatter = (s) => s.replace(/^---\n[\s\S]*?\n---\n?/, '')
-const clip = (s, n = 400) => { const one = String(s ?? '').replace(/\s+/g, ' ').trim(); return one.length > n ? one.slice(0, n - 1) + '…' : one }
 const LOAD_RECHECK_MS = 60_000
 
 // A task's worktree, new or left from an earlier run. Run under the git queue.
@@ -241,15 +245,13 @@ async function openWorktree(wt, branch) {
   await run('git', ['worktree', 'add', wt, ...(exists ? [branch] : ['-b', branch])])
 }
 
-// A worktree readied for its agents and the gates: node_modules linked to the shared install for its
-// lockfile (packages.mjs, which installs it once if it is new), then settings.worktree_setup if any.
-// Outside the git queue: a first install takes minutes, and nothing else should wait for it.
-export async function prepareWorktree(id, wt, { settings, say = () => {} }) {
-  await linkPackages(wt, { main: ROOT, settings, say: (l) => say(l.replace('» packages', `» ${id}: packages`)) })
-  if (settings.worktree_setup) {
-    const r = await run('sh', ['-c', settings.worktree_setup], { cwd: wt })
-    if (!r.ok) say(`» ${id}: worktree setup failed: ${(r.stderr || r.stdout).slice(-400)}`)
-  }
+// Notes an agent reads (the feature's notes, the checks result) are copied into its own checkout,
+// in a folder git ignores, so no agent needs access to a folder outside it.
+const NOTES = join('harness', '.notes')
+function notesInto(wt, notes) {
+  excludeEverywhere(wt, `${NOTES}/`, 'notes the workflow runner copies in for its agents')
+  mkdirSync(join(wt, NOTES), { recursive: true })
+  return notes.map((n) => { const path = join(wt, NOTES, `feature-${n.kind}.md`); copyFileSync(n.path, path); return { ...n, path } })
 }
 
 /* ---------- one run ------------------------------------------------------------ */
@@ -267,10 +269,10 @@ async function main() {
   const simulate = !!workflow.simulate || process.argv.includes('--simulate')
   const convergeOnly = process.argv[2] === 'converge'
   const onlySpec = process.argv.includes('--spec') ? process.argv[process.argv.indexOf('--spec') + 1] : null
-  // Converge settings: off unless workflow.json says when; the spec reviewer is read-only (its name ends in reviewer).
-  if (settings.converge != null && (typeof settings.converge !== 'object' || Array.isArray(settings.converge))) throw new Error('workflow.json settings.converge must be an object like {"when": "on-feature-done"}')
-  const conv = { when: 'off', agent: 'spec-reviewer', max_rounds: 3, ...settings.converge }
+  // Converge: off unless workflow.json says when; the spec reviewer is read-only (its name ends in reviewer).
+  const conv = settings.converge
   const minutes = settings.checks_timeout_minutes
+  const tests = testsOf(settings)
 
   const runId = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   const runDir = join(ROOT, 'harness', 'runs', runId)
@@ -344,10 +346,19 @@ async function main() {
   }
 
   /* --- one agent session ------------------------------------------------------ */
-  async function runAgent(step, ctx) {
+  // Every session's cost counts toward the run, and a usage limit stops new work.
+  async function runAgent(step, ctx, opts) {
+    const res = await session(step, ctx, opts)
+    cost += res.cost
+    if (res.usage) stopNew = 'usage'
+    return res
+  }
+  const halted = () => stopNew === 'usage' || stopping
+
+  async function session(step, ctx, { addDirs = [] } = {}) {
     if (stopping) return { ok: false, stopped: true, text: 'the runner is stopping', cost: 0 }
     const logPath = join(runDir, 'agents', `${ctx.id}-${step.id}-${ctx.attempt}.log`)
-    if (simulate) return simulateAgent(step, ctx, logPath)
+    if (simulate) return simulateAgent(step, ctx, logPath, { sim: workflow.simulate ?? {}, base })
     const body = agentFile(step.agent)
     if (!body) return { ok: false, text: `no agent file .claude/agents/${step.agent}.md`, cost: 0 }
     const prompt = [
@@ -355,14 +366,12 @@ async function main() {
       `- Task \`${ctx.id}\`, attempt ${ctx.attempt} of ${settings.attempts}. Its brief is below.`,
       `- You are in a git worktree on branch \`${ctx.branch}\`. The base branch is \`${base}\`.`,
       ctx.writeNote ? `- Write your note to: ${ctx.writeNote}` : null,
-      ...(ctx.featureNotes ?? []).filter((n) => existsSync(n.path)).map((n) => `- The feature's ${n.kind} note, written once for all its tasks${n.kind === 'design' ? ', which the work must follow' : ''}: ${n.path}`),
+      ...(ctx.featureNotes ?? []).map((n) => `- The feature's ${n.kind} note, written once for all its tasks${n.kind === 'design' ? ', which the work must follow' : ''}: ${n.path}`),
       ctx.checksPath && /reviewer$/.test(step.agent) && existsSync(ctx.checksPath) ? `- The checks step's result, run once on this branch: ${ctx.checksPath}. Read it; do not run the gates or tests again.` : null,
       ctx.findings ? `- Findings from the last attempt, to fix first:\n${ctx.findings}` : null,
       '', ctx.brief,
     ].filter((l) => l !== null).join('\n')
-    // The notes live in the run folder, outside the worktree, where an agent may not write unless
-    // the folder is added; the feature notes are read from the main checkout.
-    const args = ['-p', prompt, ...agentArgs(step, settings, { addDirs: [join(runDir, 'notes'), join(ROOT, 'harness', 'features')] })]
+    const args = ['-p', prompt, ...agentArgs(step, settings, { addDirs })]
 
     // spawn() needs an open file descriptor for the log, not a stream that has not opened yet.
     const out = openSync(logPath, 'a')
@@ -395,111 +404,12 @@ async function main() {
     return { ok, stopped: stopping && !ok, text, cost: result?.total_cost_usd ?? 0, turns: result?.num_turns ?? null, usage: !ok && (isUsageLimit(text) || isUsageLimit(stderr)) }
   }
 
-  // The demo's agents: the same steps, events and logs, with no model call. They make real
-  // commits on the task branch, so the merge is real too.
-  async function simulateAgent(step, ctx, logPath) {
-    const sim = workflow.simulate ?? {}
-    const line = (t) => appendFileSync(logPath, `${clock()}  ${t}\n`)
-    line(`agent started (simulated ${step.agent})`)
-    const lines = {
-      researcher: ['▸ read the spec and every task of the feature', '▸ WebSearch best way to do this', '» found an official API and a maintained library'],
-      designer: ['▸ read DESIGN.md and the tokens', '▸ read the screens this feature touches', '» layout, states and accessibility decided'],
-      builder: ['▸ subagent: read the code this task touches', `▸ write test/${ctx.id}.test.txt`, `▸ write src/${ctx.id}.txt`, '▸ $ node harness/bin/verify.mjs tests', '▸ $ git commit'],
-      reviewer: [`▸ $ git diff ${base}...HEAD`, '▸ read the checks result', '» checking each acceptance line'],
-      'security-reviewer': ['▸ read CLAUDE.md', `▸ $ git diff ${base}...HEAD`, '» checking secrets, private data, access, money'],
-      'spec-reviewer': [`▸ read ${ctx.spec}`, '▸ grep for each requirement', '» checking the feature against the whole spec'],
-    }[step.agent] ?? []
-    for (const l of lines) { await sleep(500 + Math.random() * (sim.step_ms ?? 1500)); line(l) }
-    let text = 'done'
-    if (ctx.writeNote) writeFileSync(ctx.writeNote, `# ${ctx.id}: ${step.agent} note (simulated)\n\n${step.agent === 'designer' ? '**Layout:** one column on a phone, two from 900px.' : '**Recommendation:** use the documented API.'}\n`)
-    if (step.agent === 'builder') {
-      // A sensitive task's simulated work sits under src/auth/, so the checks step finds it sensitive.
-      const dir = (sim.sensitive ?? []).includes(ctx.id) ? 'src/auth' : 'src'
-      for (const [file, body] of [[`test/${ctx.id}.test.txt`, 'its tests'], [`${dir}/${ctx.id}.txt`, 'built']]) {
-        mkdirSync(join(ctx.wt, dirname(file)), { recursive: true })
-        writeFileSync(join(ctx.wt, file), `${body}\nattempt ${ctx.attempt}\n`)
-      }
-      await run('git', ['add', '-A', 'src', 'test'], { cwd: ctx.wt })
-      await run('git', ['commit', '-qm', `build(${ctx.id}): simulated build with its tests`], { cwd: ctx.wt })
-    }
-    if (step.agent === 'reviewer') {
-      const fail = (sim.fail_review ?? []).includes(ctx.id) && ctx.attempt === 1
-      text = '```json\n' + JSON.stringify(fail
-        ? { verdict: 'fail', findings: [{ line: 'acceptance 2', where: `src/${ctx.id}.txt:1`, problem: 'the empty case is not handled' }] }
-        : { verdict: 'pass', findings: [] }) + '\n```'
-    }
-    if (step.agent === 'spec-reviewer') {
-      text = '```json\n' + JSON.stringify((sim.converge_gaps ?? []).includes(ctx.spec)
-        ? { converged: false, gaps: [{ spec_line: 'Lists show an empty state', missing: 'no empty state', task: { id: 'empty-state', title: 'Show a message when the list is empty', acceptance: ['An empty list shows a one-line message'] } }] }
-        : { converged: true, gaps: [] }) + '\n```'
-    }
-    if (step.agent === 'security-reviewer') {
-      const sensitive = (sim.sensitive ?? []).includes(ctx.id)
-      text = '```json\n' + JSON.stringify({ verdict: 'pass', sensitive, reasons: sensitive ? ['it changes who can sign in'] : [], findings: [] }) + '\n```'
-    }
-    line(`agent finished: success in 3s, ${4 + lines.length} turns`)
-    return { ok: true, text, cost: 0, turns: 4 + lines.length, usage: false }
-  }
-
-  /* --- per feature: research and design once, before its first task ------------- */
-  // feature_steps in workflow.json (researcher, designer), each run at most once per feature per
-  // run, in a throwaway checkout of the base. Notes already in harness/features/<feature>/ (from an
-  // earlier run, or written by the planner or a person) are used as they are. Tasks of a feature
-  // whose notes are being written wait for them; a failed step leaves its tasks without that note.
-  const featureRuns = new Map()
   const featureSteps = workflow.feature_steps ?? []
-  const notesOf = (f) => featureSteps.map((s) => ({ kind: s.note ?? s.id, path: join(ROOT, 'harness', 'features', f.slug, `${s.note ?? s.id}.md`) }))
-
-  function featureNotes(task) {
-    const f = featureOf(task)
-    if (!f || !featureSteps.length) return Promise.resolve([])
-    if (!featureRuns.has(f.spec)) featureRuns.set(f.spec, writeFeatureNotes(f))
-    return featureRuns.get(f.spec).then(() => notesOf(f))
-  }
-
-  async function writeFeatureNotes(f) {
-    const tasks = readdirSync(join(ROOT, 'harness', 'graph')).filter((x) => x.endsWith('.md') && x !== 'README.md')
-      .map((x) => { try { return parseFrontmatter(readFileSync(join(ROOT, 'harness', 'graph', x), 'utf8'), x).data } catch { return null } })
-      .filter((t) => t && specOf(t) === f.spec && t.status !== 'dropped')
-    const todo = featureSteps.filter((s) => !existsSync(join(ROOT, 'harness', 'features', f.slug, `${s.note ?? s.id}.md`)))
-      .filter((s) => !Array.isArray(s.phases) || tasks.some((t) => s.phases.includes(t.phase)))
-    if (!todo.length || stopNew === 'usage' || stopping) return
-    const id = `feature-${f.slug}`
-    const wt = join(ROOT, 'harness', '.worktrees', id)
-    await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
-    const brief = [`FEATURE \`${f.spec}\`: plan it once for all its tasks, so no builder has to look it up again.`, '',
-      `Its ${tasks.length} task(s), with their acceptance lines:`,
-      ...tasks.map((t) => `- \`${t.id}\` (${t.phase}): ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`)].join('\n')
-    const written = []
-    try {
-      for (const step of todo) {
-        const kind = step.note ?? step.id
-        const ctx = { id, branch: base, wt, attempt: 1, brief, writeNote: join(runDir, 'notes', `${id}-${kind}.md`), featureNotes: notesOf(f) }
-        emit('feature-step-start', { feature: f.spec, slug: f.slug, step: step.id, agent: step.agent, model: step.model })
-        say(`» feature ${f.spec}: ${step.agent} started (once for its ${tasks.length} task(s))`)
-        const res = await runAgent(step, ctx)
-        cost += res.cost
-        if (res.usage) stopNew = 'usage'
-        const ok = res.ok && existsSync(ctx.writeNote)
-        if (ok) {
-          const dest = join(ROOT, 'harness', 'features', f.slug, `${kind}.md`)
-          mkdirSync(dirname(dest), { recursive: true })
-          copyFileSync(ctx.writeNote, dest)
-          written.push(dest)
-        }
-        emit('feature-step-end', { feature: f.spec, slug: f.slug, step: step.id, agent: step.agent, result: ok ? 'done' : 'failed', note: ok ? null : res.ok ? `no note written: ${clip(res.text, 160)}` : clip(res.text, 200), cost_usd: res.cost })
-        say(`» feature ${f.spec}: ${step.agent} ${ok ? 'finished' : 'failed; its tasks go ahead without this note'}`)
-        if (res.usage || res.stopped) break
-      }
-    } finally {
-      await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
-    }
-    if (written.length) {
-      await serial(async () => {
-        await run('git', ['add', '--', ...written])
-        await run('git', ['commit', '-qm', `feature(${f.slug}): ${written.map((w) => basename(w, '.md')).join(' and ')} note(s)`, '--', ...written])
-      })
-    }
+  const notesFor = featureNotes({ root: ROOT, base, runDir, steps: featureSteps, runAgent, serial, emit, say, halted })
+  // The converge round reads a feature's notes in its own checkout of the base, where they are committed.
+  const converging = {
+    root: ROOT, base, conv, runAgent, serial, emit, say, halted,
+    notesIn: (t, wt) => { const f = featureOf(t); return f ? notesOf(wt, f.slug, featureSteps).filter((n) => existsSync(n.path)) : [] },
   }
 
   /* --- one task through the workflow ----------------------------------------- */
@@ -516,9 +426,9 @@ async function main() {
       await openWorktree(wt, branch)
       await graph('set', id, 'doing', '--claim', slot, '--branch', branch, '--attempts', String(attempt))
     })
-    await prepareWorktree(id, wt, { settings, say })
+    await prepareWorktree(id, wt, { main: ROOT, settings, say })
     emit('task-start', { task: id, title, slot, branch, worktree: `harness/.worktrees/${id}` })
-    const ctx = { id, branch, wt, attempt, findings: null, featureNotes: await featureNotes(task), checksPath: join(runDir, 'notes', `${id}-checks.md`) }
+    const ctx = { id, branch, wt, attempt, findings: null, featureNotes: notesInto(wt, await notesFor(task)), checksPath: join(wt, NOTES, `${id}-checks.md`) }
     let flags = {}
     let reviewed = 'feature'
     const finish = async (result, extra = {}) => {
@@ -565,19 +475,17 @@ async function main() {
         ctx.brief = (await graph('brief', id)).stdout
         emit('step-start', { task: id, step: step.id, agent: step.agent, model: step.model, attempt: ctx.attempt, slot })
         say(`» ${id}: ${step.agent} started (attempt ${ctx.attempt})`)
+        // A reviewer may not change the branch: it is put back to this commit afterwards.
+        const head = (await run('git', ['rev-parse', 'HEAD'], { cwd: wt })).stdout.trim()
         const res = await runAgent(step, ctx)
-        cost += res.cost
+        if (/reviewer$/.test(step.agent)) note = await putBack(head)
         if (res.stopped) return stopTask(step, res.cost)
         if (res.usage) {
-          stopNew = 'usage'
           emit('step-end', { task: id, step: step.id, result: 'failed', note: 'usage limit', cost_usd: res.cost })
           await serial(() => graph('set', id, 'todo', '--notes', `Paused at ${step.label}: Claude reported a usage limit. Start the workflow again later.`))
           return finish('paused', { reason: 'usage limit' })
         }
         if (/reviewer$/.test(step.agent)) {
-          // Reviewers are read-only: anything they changed in the worktree is thrown away.
-          const dirty = (await run('git', ['status', '--porcelain'], { cwd: wt })).stdout.trim()
-          if (dirty) { await run('git', ['checkout', '--', '.'], { cwd: wt }); await run('git', ['clean', '-fdq'], { cwd: wt }); note = 'it changed files; the changes were discarded' }
           const v = parseVerdict(res.text)
           if (!v) { outcome = 'fail'; ctx.findings = `- the ${step.agent} gave no verdict: ${clip(res.text, 200)}` }
           else {
@@ -607,11 +515,11 @@ async function main() {
       } else if (step.id === 'checks') {
         emit('step-start', { task: id, step: step.id, attempt: ctx.attempt, slot })
         // The lockfile may have changed (the builder added a package): relink before the gates.
-        await prepareWorktree(id, wt, { settings, say })
+        await prepareWorktree(id, wt, { main: ROOT, settings, say })
         const hasGates = existsSync(join(wt, 'harness', 'bin', 'verify.mjs'))
         const res = simulate || !hasGates
           ? { outcome: 'pass', note: hasGates ? null : 'no harness/bin/verify.mjs on this branch', output: '' }
-          : await checksStep({ wt, base, minutes, groups: agentGroups })
+          : await checksStep({ wt, base, task: id, tests, minutes, groups: agentGroups })
         if (stopping) return stopTask(step)
         outcome = res.outcome
         if (outcome === 'fail') ctx.findings = res.findings
@@ -623,12 +531,15 @@ async function main() {
           reviewed = review.reviewed
           await serial(() => graph('set', id, 'review', '--claim', slot))
         }
-        writeFileSync(ctx.checksPath, [`# ${id}: checks, attempt ${ctx.attempt}: ${outcome}`, '',
+        // Kept in the run folder for the record; the reviewer reads the copy in its checkout.
+        const checksNote = join(runDir, 'notes', `${id}-checks.md`)
+        writeFileSync(checksNote, [`# ${id}: checks, attempt ${ctx.attempt}: ${outcome}`, '',
           review ? `Review: ${review.why}` : null, '', '```', clip(res.output, 6000) || res.note || '', '```', ''].filter((l) => l !== null).join('\n'))
+        copyFileSync(checksNote, ctx.checksPath)
         emit('step-end', { task: id, step: step.id, result: outcome, note: res.note, review: review ? { reviewed: review.reviewed, sensitive: review.sensitive, big: review.big, why: review.why } : undefined })
       } else if (step.kind === 'decision') {
         const conflict = !(await run('git', ['merge-tree', '--write-tree', base, branch])).ok
-        const d = decideMerge({ sensitive, conflict, merge: settings.merge })
+        const d = decideMerge({ sensitive, conflict, merge: settings.merge, harness: flags.harness ? flags.why.replace(/^sensitive: /, '') : null })
         outcome = d.wait ? 'yes' : 'no'
         emit('step-end', { task: id, step: step.id, result: outcome, note: d.reason ?? null })
         if (d.wait) {
@@ -651,13 +562,22 @@ async function main() {
     }
     return finish('done')
 
-    // The branch's diff against the base, read for reviewNeeded.
+    // The branch's diff against the base, read for reviewNeeded. (A binary file counts no lines.)
     async function triage(t) {
-      const numstat = (await run('git', ['diff', '--numstat', `${base}...HEAD`], { cwd: wt })).stdout.split('\n').filter(Boolean).map((l) => l.split('\t'))
-      const changed = numstat.map((x) => x[2])
-      const lines = numstat.filter((x) => !/^harness\/(graph|features)\//.test(x[2])).reduce((n, [a, d]) => n + (Number(a) || 0) + (Number(d) || 0), 0)
+      const files = (await run('git', ['diff', '--numstat', '--no-renames', `${base}...HEAD`], { cwd: wt })).stdout.split('\n').filter(Boolean)
+        .map((l) => l.split('\t')).map(([a, d, path]) => ({ path, lines: (Number(a) || 0) + (Number(d) || 0) }))
       const added = (await run('git', ['diff', '-U0', `${base}...HEAD`], { cwd: wt })).stdout.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n')
-      return reviewNeeded({ task: t, changed, added, lines, settings })
+      return reviewNeeded({ task: t, files, added, settings })
+    }
+
+    // After a reviewer: the branch back at `head`, and any file it wrote gone. Says what it undid.
+    async function putBack(head) {
+      const moved = (await run('git', ['rev-parse', 'HEAD'], { cwd: wt })).stdout.trim() !== head
+      const dirty = (await run('git', ['status', '--porcelain'], { cwd: wt })).stdout.trim()
+      if (!moved && !dirty) return null
+      await run('git', ['reset', '-q', '--hard', head], { cwd: wt })
+      await run('git', ['clean', '-fdq'], { cwd: wt })
+      return `it ${moved ? 'moved the branch' : 'changed files'}; that was undone`
     }
 
     // Another attempt, with the findings in the task's notes, or blocked once attempts run out.
@@ -675,122 +595,14 @@ async function main() {
     // The runner itself is being stopped: the step was cut off, not failed. The task goes back to
     // todo with its attempts and branch as they are, so the next run takes it up again.
     async function stopTask(at, stepCost = 0) {
-      if (/reviewer$/.test(at.agent ?? '')) { await run('git', ['checkout', '--', '.'], { cwd: wt }); await run('git', ['clean', '-fdq'], { cwd: wt }) }
       emit('step-end', { task: id, step: at.id, agent: at.agent, result: 'stopped', note: 'the runner was stopped', cost_usd: stepCost })
       await serial(() => graph('set', id, 'todo', '--notes', `Stopped at ${at.label.toLowerCase()} when the workflow runner was stopped; attempt ${ctx.attempt} not counted.`))
       return finish('stopped', { reason: 'the runner was stopped' })
     }
   }
 
-  /* --- converge: check finished features against their whole spec (converge.mjs) ------- */
-  // Returns how many gap tasks it made. Each check runs the spec reviewer through runAgent, so its
-  // cost counts toward the run and a usage limit stops it like any other agent. It is also the one
-  // review of the tasks that had no reviewer of their own.
-  // A task's spec: comes from a task file, which converge itself writes from model output: only
-  // a markdown file inside the project is read, or later marked built.
-  const specPath = (file) => {
-    const p = resolve(ROOT, file)
-    return p.startsWith(ROOT + sep) && p.endsWith('.md') ? p : null
-  }
-
-  async function convergeRound(only = null) {
-    const dir = join(ROOT, 'harness', 'graph')
-    const files = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
-    const tasks = files.map((f) => parseFrontmatter(readFileSync(join(dir, f), 'utf8'), f).data)
-    const specs = {}
-    for (const t of tasks) {
-      const s = specOf(t)
-      if (!s || s in specs) continue
-      const { file, anchor } = splitSpec(s)
-      const path = specPath(file)
-      const text = path && existsSync(path) ? readFileSync(path, 'utf8') : null
-      specs[s] = featureText(text, anchor)
-      if (text != null && specs[s] == null) say(`» converge: ${s}: no heading matches #${anchor}, so its tasks are not checked`)
-    }
-    const stateFile = join(ROOT, 'harness', 'converge.json')
-    const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
-    const { check, stuck } = featuresToCheck(tasks, specs, state, conv.max_rounds, only)
-    for (const s of stuck) say(`» converge: ${s} did not converge after ${conv.max_rounds} rounds — needs a person`)
-    let made = 0
-    for (const f of check) {
-      if (stopNew === 'usage' || stopping) break
-      const id = `converge-${basename(f.spec).replace('.md', '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 60).replace(/-+$/, '')
-      // A throwaway checkout of the base branch: the reviewer reads it and may run the tests, and
-      // anything it writes there is thrown away with it.
-      const wt = join(ROOT, 'harness', '.worktrees', id)
-      await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
-      const unreviewed = f.tasks.filter((t) => t.reviewed !== 'task')
-      const brief = [f.spec.includes('#')
-        ? `TASK ${id}: check the section \`${f.spec}\` (only that heading's section) against the code on \`${base}\`. If it has a **Settled** block, check only the settled lines; its Replaced and Open lines are not requirements.`
-        : `TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
-        `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
-        ...f.tasks.map((t) => `- \`${t.id}\`${t.reviewed === 'task' ? '' : ' (no reviewer of its own)'}: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`),
-        ...(unreviewed.length ? ['', `This is also the one code review of the ${unreviewed.length} task(s) marked "no reviewer of its own": for each, check its acceptance lines are met, its tests really test them and were not weakened, and its structure is sound (see your Feature review section). A problem there is a gap like any other.`] : [])].join('\n')
-      const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, featureNotes: featureOf(f.tasks[0] ?? {}) ? notesOf(featureOf(f.tasks[0])) : [] }
-      say(`» converge: ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec${unreviewed.length ? ` and reviewing ${unreviewed.length} task(s) with no reviewer of their own` : ''}`)
-      let res
-      try {
-        res = await runAgent({ id: 'converge', agent: conv.agent, model: conv.model, label: 'Check the feature against its spec' }, ctx)
-      } finally {
-        await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
-      }
-      cost += res.cost
-      if (res.stopped) break
-      if (res.usage) { stopNew = 'usage'; emit('converge', { spec: f.spec, result: 'usage limit' }); break }
-      const verdict = parseConvergence(res.text)
-      if (!verdict) {
-        say(`✗ converge: ${f.spec}: the spec reviewer gave no verdict; nothing changed`)
-        emit('converge', { spec: f.spec, result: 'no verdict', note: clip(res.text, 200), cost_usd: res.cost })
-        continue
-      }
-      const taken = [...tasks.map((t) => t.id), ...files.map((x) => x.slice(0, -3))]
-      const gaps = verdict.converged ? [] : gapTasks(verdict, f.spec, taken, f.tasks[0]?.phase)
-      const written = gaps.map(({ task, body }) => {
-        const file = join('harness', 'graph', `${task.id}.md`)
-        writeFileSync(join(ROOT, file), serialize(task, body))
-        tasks.push(task)
-        files.push(`${task.id}.md`)
-        return file
-      })
-      // A gap file the schema refuses would stop every later `graph next`: take the round back.
-      if (written.length && (await graph('validate')).code !== 0) {
-        for (const file of written) unlinkSync(join(ROOT, file))
-        say(`✗ converge: ${f.spec}: the gap tasks failed the graph check; none were kept`)
-        emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
-        continue
-      }
-      // A converged sheet area: its settled lines are built, so they get their built: mark.
-      // The key is saved for the marked text, or the next round would see a changed area and check it again.
-      let key = f.key
-      const { file: specFile, anchor } = splitSpec(f.spec)
-      const specAt = specPath(specFile)
-      if (!gaps.length && anchor && specAt && existsSync(specAt)) {
-        const head = (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim()
-        const before = readFileSync(specAt, 'utf8')
-        const after = markBuilt(before, anchor, head)
-        if (after !== before) {
-          writeFileSync(specAt, after)
-          written.push(specFile)
-          key = featureKey(featureText(after, anchor), f.tasks.map((t) => t.id))
-        }
-      }
-      const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
-      state[f.spec] = { key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
-      writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
-      const paths = [join('harness', 'converge.json'), ...written]
-      await serial(async () => {
-        await run('git', ['add', '--', ...paths])
-        await run('git', ['commit', '-qm', `converge(${basename(f.spec).replace('.md', '')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
-      })
-      made += gaps.length
-      emit('converge', { spec: f.spec, result: gaps.length ? 'gaps' : 'converged', gaps: gaps.map((g) => g.task.id), reviewed: unreviewed.map((t) => t.id), cost_usd: res.cost })
-      say(`» converge: ${f.spec}: ${gaps.length ? `${gaps.length} gap(s), new tasks ${gaps.map((g) => g.task.id).join(', ')}` : 'converged'}`)
-    }
-    return made
-  }
-
   if (convergeOnly) {
-    const made = await convergeRound(onlySpec)
+    const made = await convergeRound(onlySpec, converging)
     raw('')
     raw(`converge: ${made} new task(s)`)
     emit('run-end', { result: `converge: ${made} new task(s)`, tasks: 0, cost_usd: Math.round(cost * 100) / 100 })
@@ -804,7 +616,8 @@ async function main() {
   const queuedAt = async (id) => 1000 * Number((await run('git', ['log', '-1', '--format=%ct', '--', join('harness', 'graph', `${id}.md`)])).stdout.trim())
   const startBatch = (ids) => runBatch(ids, {
     root: ROOT, base, minutes, groups: agentGroups, lock: serial, say, emit,
-    prepare: (wt) => prepareWorktree('batch', wt, { settings, say }),
+    // The full run gets packages of its own: a builder could have written inside a shared install.
+    prepare: (wt) => prepareWorktree('batch', wt, { main: ROOT, settings, own: true, say }),
     // The demo's batch merges for real but runs no suite.
     suite: simulate ? async () => ({ ok: true, stdout: '', stderr: '' }) : null,
   })
@@ -863,7 +676,7 @@ async function main() {
     if (!active.size) {
       // Nothing running and nothing stopped the run (a usage, spend or task cap ends it as before):
       // check finished features against their specs, and start their gap tasks.
-      if (conv.when === 'on-feature-done' && !stopNew && (await convergeRound()) > 0 && !stopNew) continue
+      if (conv.when === 'on-feature-done' && !stopNew && (await convergeRound(null, converging)) > 0 && !stopNew) continue
       if (stopNew === 'stopped') reason = '── the runner was stopped ──'
       else if (stopNew === 'usage') reason = '── usage limit reached — stopping ──'
       else if (stopNew === 'spend') reason = `── reached the run's spend limit ($${settings.max_cost_usd_per_run}) ──`

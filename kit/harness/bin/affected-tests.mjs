@@ -14,9 +14,10 @@
 // script a test only starts). Nothing is picked by guessing at names: a file that is only read
 // at run time from a name built in code is caught by the batch's full run.
 
-import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
+import { git } from './proc.mjs'
+import { HARNESS_OWN, LOCKFILES } from './settings.mjs'
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.nuxt', '.svelte-kit', 'dist', 'build', 'coverage', '.turbo', '.cache'])
 const SKIP_PATHS = new Set(['harness/runs', 'harness/.worktrees', 'harness/.packages', '.claude/worktrees'])
@@ -24,15 +25,12 @@ const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/
 const EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json']
 /** A change to any of these runs the full suite. */
 const FULL_TRIGGERS = [
-  /(^|\/)package(-lock)?\.json$/, /(^|\/)(pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$/, /(^|\/)[tj]sconfig[\w.-]*\.json$/,
+  /(^|\/)package\.json$/, LOCKFILES, /(^|\/)[tj]sconfig[\w.-]*\.json$/,
   /(^|\/)\.(nvmrc|node-version|npmrc)$/, /^harness\/bin\//, /^harness\/workflow\.json$/,
   /(^|\/)(vitest|jest|playwright|babel|vite|next|svelte|astro)\.config\./,
 ]
-/** Files the harness writes for itself; they change no test. */
-const IGNORED = [/^harness\/graph\//, /^harness\/runs\//, /^harness\/features\//, /^harness\/converge\.json$/]
 
 const toRel = (root, abs) => relative(root, abs).split(sep).join('/')
-const git = (root, args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
 
 /** Every code file under `dirs` of `root` (repo-relative, '/'-separated), past build output and packages. */
 export function walkCode(root, dirs = ['.']) {
@@ -123,7 +121,7 @@ export function buildGraph(root, tests) {
 /** `{ full: true, reason }`, or `{ full: false, files }`: the test files to run, sorted. */
 export function selectTests({ changed, graph, tests }) {
   if (!changed) return { full: true, reason: 'the base branch was not found' }
-  const counted = changed.filter((f) => !IGNORED.some((re) => re.test(f)))
+  const counted = changed.filter((f) => !HARNESS_OWN.test(f))
   if (!counted.length) return { full: true, reason: 'no changes against the base' }
   const trigger = counted.find((f) => [...FULL_TRIGGERS, ...(tests.full_triggers ?? [])].some((re) => re.test(f)))
   if (trigger) return { full: true, reason: `${trigger} changed` }
@@ -153,20 +151,3 @@ function reachedTests(file, importers, known) {
 /** The selection for the checkout at `root` against `base`. */
 export const affectedTests = (root, base, tests) =>
   selectTests({ changed: base ? changedFiles(root, base) : null, graph: buildGraph(root, tests), tests })
-
-/** The index of the bracket closing the one at `open` in `text`, or -1. Skips strings, not comments. */
-export function closeOf(text, open) {
-  let depth = 0
-  for (let i = open; i < text.length; i++) {
-    const c = text[i]
-    if (c === '(' || c === '[' || c === '{') depth++
-    else if (c === ')' || c === ']' || c === '}') { if (--depth === 0) return i }
-    else if (c === "'" || c === '"' || c === '`') {
-      let j = i + 1
-      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1
-      if (j >= text.length) return -1
-      i = j
-    }
-  }
-  return -1
-}

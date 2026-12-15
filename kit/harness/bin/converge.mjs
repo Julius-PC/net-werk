@@ -1,6 +1,6 @@
-// Converge: the pure parts of checking a whole feature against its spec once its tasks are done.
-// The workflow runner (workflow.mjs) does the running; these functions decide what to check and
-// turn a verdict into new tasks. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
+// Converge: checking a whole feature against its spec once its tasks are done. The pure parts
+// decide what to check and turn a verdict into new tasks; convergeRound, at the end, is the round
+// the workflow runner (workflow.mjs) runs. (From the net-werk kit: https://github.com/Julius-PC/net-werk)
 //
 // Each task is reviewed against its own acceptance lines; nothing checked that the tasks together
 // build what the spec asks for. A feature is every task with the same `spec:`: a file, or one
@@ -13,6 +13,10 @@
 // converging, the feature is reported as stuck.
 
 import { createHash } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, join, resolve, sep } from 'node:path'
+import { parseFrontmatter, serialize } from './graph.mjs'
+import { clip, run as runIn } from './proc.mjs'
 
 /* ---------- pure parts (tested in net-werk's test/converge.test.mjs) ---------- */
 
@@ -132,4 +136,118 @@ export function gapTasks(verdict, spec, taken, phase) {
     })
   }
   return out
+}
+
+/* ---------- one converge round, run by the workflow runner -------------------------------- */
+
+/**
+ * Check each finished feature against its whole spec, and turn the gaps into tasks. Returns how
+ * many gap tasks it made. The spec reviewer runs through `runAgent`, so its cost counts toward the
+ * run and a usage limit stops it like any other agent. It is also the one review of the tasks that
+ * had no reviewer of their own. `only` checks one spec now; `serial` queues git work in the main
+ * checkout `root`; `halted()` says the run takes no new agent work; `notesIn(task, wt)` gives the
+ * feature notes in the checkout `wt`.
+ */
+// A task's spec: comes from a task file, which converge itself writes from model output: only
+// a markdown file inside the project is read, or later marked built.
+const specPath = (root, file) => {
+  const p = resolve(root, file)
+  return p.startsWith(root + sep) && p.endsWith('.md') ? p : null
+}
+
+export async function convergeRound(only, { root: ROOT, base, conv, runAgent, serial, emit, say, halted, notesIn }) {
+  const run = (cmd, args) => runIn(cmd, args, { cwd: ROOT })
+  const graph = (...args) => run('node', ['harness/bin/graph.mjs', ...args])
+  const dir = join(ROOT, 'harness', 'graph')
+  const files = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md')
+  const tasks = files.map((f) => parseFrontmatter(readFileSync(join(dir, f), 'utf8'), f).data)
+  const specs = {}
+  for (const t of tasks) {
+    const s = specOf(t)
+    if (!s || s in specs) continue
+    const { file, anchor } = splitSpec(s)
+    const path = specPath(ROOT, file)
+    const text = path && existsSync(path) ? readFileSync(path, 'utf8') : null
+    specs[s] = featureText(text, anchor)
+    if (text != null && specs[s] == null) say(`» converge: ${s}: no heading matches #${anchor}, so its tasks are not checked`)
+  }
+  const stateFile = join(ROOT, 'harness', 'converge.json')
+  const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {}
+  const { check, stuck } = featuresToCheck(tasks, specs, state, conv.max_rounds, only)
+  for (const s of stuck) say(`» converge: ${s} did not converge after ${conv.max_rounds} rounds — needs a person`)
+  let made = 0
+  for (const f of check) {
+    if (halted()) break
+    const id = `converge-${basename(f.spec).replace('.md', '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 60).replace(/-+$/, '')
+    // A throwaway checkout of the base branch: the reviewer reads it and may run the tests, and
+    // anything it writes there is thrown away with it.
+    const wt = join(ROOT, 'harness', '.worktrees', id)
+    await serial(() => run('git', ['worktree', 'add', '--detach', '--force', wt, base]))
+    const unreviewed = f.tasks.filter((t) => t.reviewed !== 'task')
+    const brief = [f.spec.includes('#')
+      ? `TASK ${id}: check the section \`${f.spec}\` (only that heading's section) against the code on \`${base}\`. If it has a **Settled** block, check only the settled lines; its Replaced and Open lines are not requirements.`
+      : `TASK ${id}: check \`${f.spec}\` against the code on \`${base}\`, all of it.`, '',
+      `The ${f.tasks.length} done tasks that built it, with their acceptance lines:`,
+      ...f.tasks.map((t) => `- \`${t.id}\`${t.reviewed === 'task' ? '' : ' (no reviewer of its own)'}: ${t.title}${(t.acceptance ?? []).map((a) => `\n  - ${a}`).join('')}`),
+      ...(unreviewed.length ? ['', `This is also the one code review of the ${unreviewed.length} task(s) marked "no reviewer of its own": for each, check its acceptance lines are met, its tests really test them and were not weakened, and its structure is sound (see your Feature review section). A problem there is a gap like any other.`] : [])].join('\n')
+    const ctx = { id, branch: base, wt, attempt: 1, spec: f.spec, brief, featureNotes: notesIn(f.tasks[0] ?? {}, wt) }
+    say(`» converge: ${f.spec}: all ${f.tasks.length} tasks done, checking it against the spec${unreviewed.length ? ` and reviewing ${unreviewed.length} task(s) with no reviewer of their own` : ''}`)
+    let res
+    try {
+      res = await runAgent({ id: 'converge', agent: conv.agent, model: conv.model, label: 'Check the feature against its spec' }, ctx)
+    } finally {
+      await serial(() => run('git', ['worktree', 'remove', '--force', wt]))
+    }
+    if (res.stopped) break
+    if (res.usage) { emit('converge', { spec: f.spec, result: 'usage limit' }); break }
+    const verdict = parseConvergence(res.text)
+    if (!verdict) {
+      say(`✗ converge: ${f.spec}: the spec reviewer gave no verdict; nothing changed`)
+      emit('converge', { spec: f.spec, result: 'no verdict', note: clip(res.text, 200), cost_usd: res.cost })
+      continue
+    }
+    const taken = [...tasks.map((t) => t.id), ...files.map((x) => x.slice(0, -3))]
+    const gaps = verdict.converged ? [] : gapTasks(verdict, f.spec, taken, f.tasks[0]?.phase)
+    const written = gaps.map(({ task, body }) => {
+      const file = join('harness', 'graph', `${task.id}.md`)
+      writeFileSync(join(ROOT, file), serialize(task, body))
+      tasks.push(task)
+      files.push(`${task.id}.md`)
+      return file
+    })
+    // A gap file the schema refuses would stop every later `graph next`: take the round back.
+    if (written.length && (await graph('validate')).code !== 0) {
+      for (const file of written) unlinkSync(join(ROOT, file))
+      say(`✗ converge: ${f.spec}: the gap tasks failed the graph check; none were kept`)
+      emit('converge', { spec: f.spec, result: 'invalid gap tasks', cost_usd: res.cost })
+      continue
+    }
+    // A converged sheet area: its settled lines are built, so they get their built: mark.
+    // The key is saved for the marked text, or the next round would see a changed area and check it again.
+    let key = f.key
+    const { file: specFile, anchor } = splitSpec(f.spec)
+    const specAt = specPath(ROOT, specFile)
+    if (!gaps.length && anchor && specAt && existsSync(specAt)) {
+      const head = (await run('git', ['rev-parse', '--short', 'HEAD'])).stdout.trim()
+      const before = readFileSync(specAt, 'utf8')
+      const after = markBuilt(before, anchor, head)
+      if (after !== before) {
+        writeFileSync(specAt, after)
+        written.push(specFile)
+        key = featureKey(featureText(after, anchor), f.tasks.map((t) => t.id))
+      }
+    }
+    const rounds = (state[f.spec]?.rounds ?? 0) + (gaps.length ? 1 : 0)
+    state[f.spec] = { key, rounds, converged: !gaps.length, checked: new Date().toISOString().slice(0, 10), ...(gaps.length ? { gaps: gaps.map((g) => g.task.id) } : {}) }
+    writeFileSync(stateFile, JSON.stringify(state, null, 2) + '\n')
+    const paths = [join('harness', 'converge.json'), ...written]
+    await serial(async () => {
+      await run('git', ['add', '--', ...paths])
+      await run('git', ['commit', '-qm', `converge(${basename(f.spec).replace('.md', '')}): ${gaps.length ? `${gaps.length} gap task(s)` : 'converged'}`, '--', ...paths])
+    })
+    made += gaps.length
+    emit('converge', { spec: f.spec, result: gaps.length ? 'gaps' : 'converged', gaps: gaps.map((g) => g.task.id), reviewed: unreviewed.map((t) => t.id), cost_usd: res.cost })
+    say(`» converge: ${f.spec}: ${gaps.length ? `${gaps.length} gap(s), new tasks ${gaps.map((g) => g.task.id).join(', ')}` : 'converged'}`)
+  }
+  return made
 }
