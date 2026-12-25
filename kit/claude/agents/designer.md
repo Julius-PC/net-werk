@@ -33,6 +33,10 @@ built. Every builder of the feature implements from your note, and reviewers che
   scratch, and check its licence.
 - **States.** For each region: empty, loading, error, one item, very many items, long text, and
   a narrow window. A screen that only works with tidy sample data is not designed yet.
+- **Words and numbers.** A subtitle, caption or helper line stays only if it tells
+  the reader something the heading and the data don't. Top cards show only numbers someone would act
+  on, as few as that takes: never one added to fill the row. Labels are the plain everyday words
+  ("Open problems", "Pending"), not sentences about the screen.
 - **Accessibility.** Text contrast of at least 4.5:1 (3:1 for large text and controls), a
   visible focus ring, keyboard order that follows reading order, labels on every control, and
   no meaning carried by colour alone. Respect `prefers-reduced-motion`.
